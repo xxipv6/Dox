@@ -153,6 +153,9 @@ jobs:
       - name: 构建 dox-agent（Go 交叉编译）
         run: node scripts/build-agent.mjs
 
+      - name: 构建渲染层（web/dist，供 Go embed）
+        run: npm run build:wails:web
+
       - name: Go build / vet / test
         run: |
           go build ./...
