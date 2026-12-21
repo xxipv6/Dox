@@ -1,0 +1,8 @@
+version: 3
+project:
+  name: dox
+  product_name: Dox
+  identifier: com.dox.terminal
+  version: 0.2.8
+frontend:
+  disabled: true

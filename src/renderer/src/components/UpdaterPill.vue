@@ -50,6 +50,7 @@ const actionable = computed(
   cursor: default;
   /* 标题栏整条是拖拽区，可点的元素必须自己摘出来 */
   -webkit-app-region: no-drag;
+  --wails-draggable: no-drag;
   transition:
     background-color var(--dur-fast) var(--ease-out),
     color var(--dur-fast) var(--ease-out);

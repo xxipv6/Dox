@@ -1,5 +1,7 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
+// Wails 桌面壳：必须在 Vue 加载前安装 window.api 桥（Electron 下自动跳过）
+import './wails-api-bridge'
 import App from './App.vue'
 import { useSettingsStore } from './stores/settings'
 import './styles.css'

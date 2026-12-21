@@ -106,7 +106,7 @@ function watchElement(
  * 标签全关掉面板就跟着收掉；切到还有文件的会话它又会回来。
  */
 const editorShown = computed(
-  () => editor.visible && editor.filesOf(store.activeSessionId).length > 0
+  () => store.sftpVisible && editor.visible && editor.filesOf(store.activeSessionId).length > 0
 )
 
 // Wave 形态：应用启动即开一个本地终端标签页。
@@ -832,7 +832,7 @@ const sftpTarget = computed<{ sessionId: string; container?: { parentSessionId: 
 
           <!-- 双击文件后在此编辑；key 绑定会话，切会话不串内容 -->
           <FileEditor
-            v-if="store.sftpVisible && editorShown && store.activeSessionId"
+            v-if="editorShown && store.activeSessionId"
             :key="`ed-${store.activeSessionId}`"
             :session-id="store.activeSessionId"
           />

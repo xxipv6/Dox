@@ -1,32 +1,21 @@
 {
   "name": "dox",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "Dox - 跨平台 SSH 终端与 SFTP 文件管理器",
   "type": "module",
-  "main": "./out/main/index.js",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/xxipv6/Dox.git"
   },
   "scripts": {
-    "dev": "electron-vite dev",
-    "build": "electron-vite build",
-    "preview": "electron-vite preview",
-    "typecheck": "npm run typecheck:node && npm run typecheck:web",
-    "typecheck:node": "tsc --noEmit -p tsconfig.node.json",
+    "typecheck": "npm run typecheck:web",
     "typecheck:web": "vue-tsc --noEmit -p tsconfig.web.json",
-    "pack": "node scripts/build-agent.mjs && npm run typecheck && npm run build && electron-builder",
-    "pack:win": "node scripts/build-agent.mjs && npm run typecheck && npm run build && electron-builder --win",
-    "pack:mac": "node scripts/build-agent.mjs && npm run typecheck && npm run build && electron-builder --mac",
-    "pack:linux": "node scripts/build-agent.mjs && npm run typecheck && npm run build && electron-builder --linux",
-    "postinstall": "node scripts/fix-node-pty-perms.mjs"
+    "build:wails:web": "vite build --config vite.wails.config.ts",
+    "build:wails": "node scripts/build-wails.mjs",
+    "build:wails:release": "node scripts/build-wails-release.mjs"
   },
   "dependencies": {
-    "electron-store": "^11.0.2",
-    "electron-updater": "^6.8.9",
-    "node-pty": "^1.1.0",
-    "ssh2": "^1.17.0",
     "zmodem.js": "^0.1.10"
   },
   "devDependencies": {
@@ -43,9 +32,7 @@
     "@codemirror/legacy-modes": "^6.5.4",
     "@codemirror/state": "^6.7.4",
     "@codemirror/view": "^6.43.11",
-    "@electron/rebuild": "^4.2.0",
     "@types/node": "^24.10.1",
-    "@types/ssh2": "^1.15.6",
     "@vitejs/plugin-vue": "^6.0.8",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-search": "^0.16.0",
@@ -54,9 +41,6 @@
     "@xterm/headless": "^6.0.0",
     "@xterm/xterm": "^6.0.0",
     "codemirror": "^6.0.2",
-    "electron": "^44.3.0",
-    "electron-builder": "^26.15.3",
-    "electron-vite": "^6.0.0-beta.1",
     "pinia": "^4.0.3",
     "playwright": "^1.63.0",
     "typescript": "~5.9.3",
@@ -66,9 +50,7 @@
   },
   "allowScripts": {
     "esbuild@0.25.12": true,
-    "esbuild@0.28.2": true,
-    "electron@44.3.0": true,
-    "node-pty@1.1.0": true
+    "esbuild@0.28.2": true
   },
   "author": "xxipv6 <3264549@qq.com>"
 }

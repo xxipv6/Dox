@@ -13,3 +13,7 @@ agent/dox-agent
 CLAUDE.md
 AGENTS.md
 dev-*/
+# Go + Wails 桌面壳构建产物
+web/dist/
+bin/
+.wails/

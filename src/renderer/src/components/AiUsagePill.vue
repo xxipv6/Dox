@@ -215,6 +215,7 @@ useEscapeToClose(
   display: inline-flex;
   align-items: center;
   -webkit-app-region: no-drag;
+  --wails-draggable: no-drag;
 }
 .ai-pill {
   display: inline-flex;

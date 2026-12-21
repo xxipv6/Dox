@@ -52,11 +52,11 @@ jobs:
         env:
           npm_config_allow_remote: all
 
-      - name: typecheck（tsc + vue-tsc）
+      - name: typecheck（vue-tsc）
         run: npm run typecheck
 
-      - name: build（electron-vite → out/）
-        run: npm run build
+      - name: build renderer（vite → web/dist）
+        run: npm run build:wails:web
 
   # ---------- Go agent：三平台 build + vet + test ----------
   # 平台垫片（sys_unix/sys_windows）的意义就是三平台都要能编译过测试
@@ -124,23 +124,14 @@ jobs:
         # gh 显式 -R 指定仓库，避免依赖当前工作目录的仓库推断
         run: gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || gh release create "$TAG" -R "$REPO" --title "$TAG" --notes ""
 
+  # ---------- Go + Wails 桌面端：Windows 构建并发布（Electron 版已停用） ----------
   package:
-    name: pack (${{ matrix.name }})
+    name: package (windows / Go + Wails)
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: [release-shell]
-    env:
-      electron_config_cache: ${{ github.workspace }}/.cache/electron
-      ELECTRON_CACHE: ${{ github.workspace }}/.cache/electron
+    runs-on: windows-latest
     permissions:
-      contents: write # 建 Release / 传资产
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: windows, os: windows-latest, flag: --win, script: pack:win }
-          - { name: macos, os: macos-latest, flag: --mac, script: pack:mac }
-          - { name: linux, os: ubuntu-latest, flag: --linux, script: pack:linux }
-    runs-on: ${{ matrix.os }}
+      contents: write # 上传 Release 资产
     steps:
       - uses: actions/checkout@v4
 
@@ -149,18 +140,9 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: 缓存 Electron 二进制
-        uses: actions/cache@v4
-        with:
-          path: |
-            .cache/electron
-          key: ${{ runner.os }}-electron-${{ hashFiles('package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-electron-
-
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version-file: go.mod
           cache: false
 
       - name: 安装依赖（优先缓存）
@@ -168,37 +150,35 @@ jobs:
         env:
           npm_config_allow_remote: all
 
-      - name: electron-builder ${{ matrix.flag }} → 发布到 Releases
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: npm run ${{ matrix.script }} -- --publish always
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: 构建 dox-agent（Go 交叉编译）
+        run: node scripts/build-agent.mjs
 
-      # 更新公告资产：旧版本发现新版时拉它做「更新前展示」（镜像 latest/download/
-      # 与 GitHub 直连同址）。三平台内容相同，只从 linux 传一份（--clobber 幂等）
-      - name: 上传 whatsnew.json 资产
-        if: startsWith(github.ref, 'refs/tags/v') && matrix.name == 'linux'
+      - name: Go build / vet / test
+        run: |
+          go build ./...
+          go vet ./...
+          go test ./...
+
+      - name: 构建 Go + Wails 桌面端（渲染层 → web/dist → bin/dox.exe）
+        run: npm run build:wails
+
+      - name: 生成发布资产（exe + latest.yml + whatsnew.json）
+        run: npm run build:wails:release
+
+      - name: 上传到 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
-        run: |
-          node scripts/dump-whatsnew.mjs dist/whatsnew.json
-          gh release upload "$TAG" dist/whatsnew.json --clobber -R "$REPO"
-
-      - name: electron-builder ${{ matrix.flag }}（手动触发不发布）
-        if: github.event_name == 'workflow_dispatch'
-        run: npm run ${{ matrix.script }}
+        run: gh release upload "$TAG" dist/Dox-*-windows-amd64.exe dist/latest.yml dist/whatsnew.json --clobber -R "$REPO"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dox-${{ matrix.name }}
+          name: dox-windows-go
           path: |
-            dist/*.exe
-            dist/*.dmg
-            dist/*.zip
-            dist/*.AppImage
-            dist/*.deb
-            dist/latest*.yml
-            dist/*.blockmap
+            dist/Dox-*-windows-amd64.exe
+            dist/latest.yml
+            dist/whatsnew.json
           if-no-files-found: error

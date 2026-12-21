@@ -1,0 +1,195 @@
+package main
+
+import (
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
+
+	"github.com/xxipv6/Dox/internal/localpty"
+	"github.com/xxipv6/Dox/internal/secrets"
+	"github.com/xxipv6/Dox/internal/store"
+)
+
+//go:embed all:web/dist
+var webAssets embed.FS
+
+//go:embed src/main/local/scripts/dox-profile.ps1 src/main/local/scripts/dox-bashrc.sh src/main/local/scripts/dox-zshrc.zsh src/main/local/scripts/dox-fish.fish
+var integrationScripts embed.FS
+
+// writeIntegrationScripts materialises shell integration scripts into userData,
+// mirroring Electron's ensureScripts() layout so zsh ZDOTDIR passthrough works.
+func writeIntegrationScripts(dataDir string) localpty.Scripts {
+	dir := filepath.Join(dataDir, "shell-integration")
+	zdotdir := filepath.Join(dir, "zdotdir")
+	if err := os.MkdirAll(zdotdir, 0o700); err != nil {
+		return localpty.Scripts{}
+	}
+	write := func(embedPath, target string) bool {
+		b, err := integrationScripts.ReadFile(embedPath)
+		if err != nil {
+			return false
+		}
+		return os.WriteFile(target, b, 0o600) == nil
+	}
+	ps1 := filepath.Join(dir, "dox-profile.ps1")
+	sh := filepath.Join(dir, "dox-bashrc.sh")
+	fish := filepath.Join(dir, "dox.fish")
+	okPS := write("src/main/local/scripts/dox-profile.ps1", ps1)
+	okSh := write("src/main/local/scripts/dox-bashrc.sh", sh)
+	okZsh := write("src/main/local/scripts/dox-zshrc.zsh", filepath.Join(zdotdir, ".zshrc"))
+	okFish := write("src/main/local/scripts/dox-fish.fish", fish)
+	passthrough := func(name string) string {
+		return "# Dox：ZDOTDIR 被占用后 zsh 不再自动读 ~/" + name + "，在这里补回\nif [ -f \"$HOME/" + name + "\" ]; then\n  . \"$HOME/" + name + "\"\nfi\n"
+	}
+	_ = os.WriteFile(filepath.Join(zdotdir, ".zshenv"), []byte(passthrough(".zshenv")), 0o600)
+	_ = os.WriteFile(filepath.Join(zdotdir, ".zprofile"), []byte(passthrough(".zprofile")), 0o600)
+	if !okPS || !okSh || !okZsh || !okFish {
+		return localpty.Scripts{}
+	}
+	return localpty.Scripts{PS1: ps1, Sh: sh, Zdotdir: zdotdir, Fish: fish}
+}
+
+// nativeConfigMiddleware serves the synchronous platform config consumed by the
+// renderer bridge (window.api.platform / windowsBuildNumber) before Vue starts.
+func nativeConfigMiddleware(cfg map[string]any) application.Middleware {
+	payload, _ := json.Marshal(cfg)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/native-config.json" {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				_, _ = w.Write(payload)
+				return
+			}
+			if r.URL.Path == "/favicon.ico" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// backgroundColor mirrors src/main/theme.ts BACKGROUND; only a sane initial paint,
+// the renderer applies the real theme as soon as CSS loads.
+func backgroundColor(dataDir string) application.RGBA {
+	raw, err := store.New(dataDir).GetSettings()
+	if err == nil && raw != nil {
+		var s struct {
+			UITheme string `json:"uiTheme"`
+		}
+		if json.Unmarshal(raw, &s) == nil && s.UITheme == "dark" {
+			return application.NewRGB(11, 18, 32)
+		}
+	}
+	return application.NewRGB(248, 250, 255)
+}
+
+func main() {
+	if handled, code := handleUpdaterHelper(os.Args); handled {
+		os.Exit(code)
+	}
+	startedAt := time.Now()
+	dataDir := store.UserDataDir()
+	st := store.New(dataDir)
+	webviewPath := filepath.Join(dataDir, "wails-webview")
+	if err := os.MkdirAll(webviewPath, 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, "create webview dir:", err)
+		os.Exit(1)
+	}
+
+	dist, err := fs.Sub(webAssets, "web/dist")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "assets:", err)
+		os.Exit(1)
+	}
+
+	bridge := newBridge(st, secrets.New(dataDir), startedAt, writeIntegrationScripts(dataDir))
+	nativeCfg := map[string]any{"platform": platformName()}
+	if build := windowsBuildNumber(); build != nil {
+		nativeCfg["windowsBuildNumber"] = *build
+	}
+
+	windowsOpts := application.WindowsOptions{
+		WebviewUserDataPath: webviewPath,
+	}
+	// Optional WebView2 remote debugging (off by default) for automated verification.
+	if port := os.Getenv("DOX_DEBUG_CDP_PORT"); port != "" {
+		windowsOpts.AdditionalBrowserArgs = []string{"--remote-debugging-port=" + port}
+	}
+
+	app := application.New(application.Options{
+		Name:        "Dox",
+		Description: "Dox - 跨平台 SSH 终端与 SFTP 文件管理器",
+		Services: []application.Service{
+			application.NewService(bridge),
+		},
+		Assets: application.AssetOptions{
+			Handler:        application.AssetFileServerFS(dist),
+			Middleware:     nativeConfigMiddleware(nativeCfg),
+			DisableLogging: true,
+		},
+		Windows: windowsOpts,
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID: "com.dox.terminal",
+			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
+				bridge.handleSecondInstance(data)
+			},
+		},
+		OnShutdown: func() {
+			bridge.shutdown()
+		},
+	})
+	bridge.app = app
+
+	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
+		Title:            "Dox",
+		Width:            1440,
+		Height:           900,
+		MinWidth:         960,
+		MinHeight:        600,
+		URL:              "/",
+		Frameless:        true,
+		EnableFileDrop:   true,
+		BackgroundColour: backgroundColor(dataDir),
+	})
+	bridge.window = win
+
+	win.OnWindowEvent(events.Common.WindowRuntimeReady, func(e *application.WindowEvent) {
+		bridge.mu.Lock()
+		bridge.runtimeAt = time.Now()
+		bridge.mu.Unlock()
+	})
+	win.OnWindowEvent(events.Common.WindowMaximise, func(e *application.WindowEvent) {
+		bridge.emit("window:state", map[string]any{"maximized": true})
+	})
+	win.OnWindowEvent(events.Common.WindowUnMaximise, func(e *application.WindowEvent) {
+		bridge.emit("window:state", map[string]any{"maximized": false})
+	})
+	win.OnWindowEvent(events.Common.WindowFilesDropped, func(e *application.WindowEvent) {
+		files := e.Context().DroppedFiles()
+		if files == nil {
+			files = []string{}
+		}
+		bridge.emit("files-dropped", map[string]any{"files": files})
+	})
+
+	bridge.setBootArgs(os.Args[1:])
+
+	if err := app.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "application.Run:", err)
+		if runtime.GOOS == "windows" {
+			os.Exit(1)
+		}
+		os.Exit(1)
+	}
+}

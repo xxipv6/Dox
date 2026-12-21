@@ -82,8 +82,9 @@ onUnmounted(() => off?.())
   padding: 0 var(--sp-3);
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
-  /* 整条可拖窗口 */
+  /* 整条可拖窗口：Electron 认 -webkit-app-region，Wails v3 认 --wails-draggable */
   -webkit-app-region: drag;
+  --wails-draggable: drag;
   user-select: none;
   /*
    * 标题栏必须**自成一层**，永远盖在全屏背板之上。
@@ -129,6 +130,7 @@ onUnmounted(() => off?.())
   height: 100%;
   /* 按钮必须自己可点，否则会被上面整条的拖拽区吃掉 */
   -webkit-app-region: no-drag;
+  --wails-draggable: no-drag;
 }
 /* 右侧组合：容量挂件 + 窗口按钮，挂件自己已标 no-drag */
 .tb-right {
@@ -137,6 +139,8 @@ onUnmounted(() => off?.())
   gap: var(--sp-2);
   padding-right: var(--sp-2);
   height: 100%;
+  /* 右侧挂件和窗口按钮整组不参与拖拽（Wails v3 的 --wails-draggable 会继承） */
+  --wails-draggable: no-drag;
 }
 .tb-right .tb-controls {
   padding-right: 0;
