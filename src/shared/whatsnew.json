@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.2.9",
+    "notes": [
+      "macOS 使用原生红绿灯标题栏，修复关闭/最小化/缩放按钮缺失与标题栏图标重叠",
+      "应用图标改用原 Dox 的 >_ 渐变图标，修复 Dock 显示 Wails 默认 W 图标",
+      "macOS 本地终端继承登录 shell 环境，修复 Homebrew/pyenv 等 PATH 缺失",
+      "旧版保存的密码解密失败时不再显示内部错误标记，并自动打开设备编辑框重新输入一次密码",
+      "工程目录整理：桌面桥接层与测试迁移到 internal/desktop，根目录仅保留 main.go",
+      "macOS 发布资产精简为 arm64 DMG"
+    ]
+  },
+  {
     "version": "0.2.8",
     "notes": [
       "桌面端全面切换到 Go + Wails（不再发布 Electron 版），体积更小、启动和主进程能力用 Go 原生实现",

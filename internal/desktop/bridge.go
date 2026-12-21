@@ -30,7 +30,7 @@ import (
 )
 
 // appVersion must track package.json "version".
-const appVersion = "0.2.8"
+const appVersion = "0.2.9"
 
 const maxZmodemFileBytes = 256 * 1024 * 1024
 

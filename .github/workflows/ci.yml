@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: '可选：把本次 macOS 产物上传到已存在的 Release tag（例如 v0.2.8）'
+        description: '可选：把本次 macOS arm64 DMG 上传到已存在的 Release tag（例如 v0.2.9）'
         required: false
         default: ''
 
@@ -211,51 +211,34 @@ jobs:
           CGO_ENABLED=0 go vet -tags purego ./...
           CGO_ENABLED=0 go test -tags purego ./...
 
-      - name: 构建 macOS arm64 .app 与 DMG（purego，未签名）
+      - name: 构建 macOS arm64 DMG（purego，未签名）
         run: |
-          npm run build:wails:mac
           npm run build:wails:mac:dmg
           version=$(node -p "require('./package.json').version")
           mkdir -p dist
           cp bin/dox.dmg "dist/Dox-${version}-macos-arm64.dmg"
-          ditto -c -k --sequesterRsrc --keepParent bin/dox.app "dist/Dox-${version}-macos-arm64.zip"
 
-      - name: 构建 macOS amd64 DMG（purego，未签名）
-        run: |
-          npm run build:wails:mac:intel:dmg
-          version=$(node -p "require('./package.json').version")
-          cp bin/dox.dmg "dist/Dox-${version}-macos-amd64.dmg"
-
-      - name: 校验 DMG 可挂载、包含 App 与 Applications 链接、架构正确
+      - name: 校验 arm64 DMG 可挂载、包含 App 与 Applications 链接、架构正确
         run: |
           version=$(node -p "require('./package.json').version")
-          for arch in arm64 amd64; do
-            dmg="dist/Dox-${version}-macos-${arch}.dmg"
-            hdiutil verify "$dmg"
-            mnt=$(mktemp -d)
-            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
-            test -d "$mnt/dox.app"
-            test -L "$mnt/Applications"
-            test -f "$mnt/dox.app/Contents/Resources/icons.icns"
-            binary_arch=$(lipo -archs "$mnt/dox.app/Contents/MacOS/dox")
-            echo "$dmg binary arch: $binary_arch"
-            if [ "$arch" = "arm64" ]; then
-              echo "$binary_arch" | grep -q "arm64"
-            else
-              echo "$binary_arch" | grep -q "x86_64"
-            fi
-            hdiutil detach "$mnt"
-            rmdir "$mnt"
-            shasum -a 256 "$dmg" | tee -a dist/SHA256SUMS-macos.txt
-          done
+          dmg="dist/Dox-${version}-macos-arm64.dmg"
+          hdiutil verify "$dmg"
+          mnt=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
+          test -d "$mnt/dox.app"
+          test -L "$mnt/Applications"
+          test -f "$mnt/dox.app/Contents/Resources/icons.icns"
+          binary_arch=$(lipo -archs "$mnt/dox.app/Contents/MacOS/dox")
+          echo "$dmg binary arch: $binary_arch"
+          echo "$binary_arch" | grep -q "arm64"
+          hdiutil detach "$mnt"
+          rmdir "$mnt"
+          shasum -a 256 "$dmg" | tee -a dist/SHA256SUMS-macos.txt
 
       - uses: actions/upload-artifact@v4
         with:
           name: dox-macos
-          path: |
-            dist/Dox-*-macos-*.dmg
-            dist/Dox-*-macos-arm64.zip
-            dist/SHA256SUMS-macos.txt
+          path: dist/Dox-*-macos-arm64.dmg
           if-no-files-found: error
 
       - name: 上传 macOS 资产到 GitHub Release
@@ -268,4 +251,4 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           target="${RELEASE_TAG:-$TAG}"
-          gh release upload "$target" dist/Dox-*-macos-*.dmg dist/Dox-*-macos-arm64.zip dist/SHA256SUMS-macos.txt --clobber -R "$REPO"
+          gh release upload "$target" dist/Dox-*-macos-arm64.dmg --clobber -R "$REPO"
