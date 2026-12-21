@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	updaterMirrorFeed   = "https://gh-proxy.org/https://github.com/xxipv6/Dox/releases/latest/download/"
+	updaterMirrorFeed   = "https://gh-proxy.com/https://github.com/xxipv6/Dox/releases/latest/download/"
 	updaterGithubFeed   = "https://github.com/xxipv6/Dox/releases/latest/download/"
 	updaterReleasesPage = "https://github.com/xxipv6/Dox/releases/latest"
 	updaterStallTimeout = 60 * time.Second
