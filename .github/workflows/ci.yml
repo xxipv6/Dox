@@ -1,6 +1,6 @@
 name: CI
 
-# push main 不触发：日常推送不需要三平台 matrix 空跑（本地已验）。
+# push main 不触发：日常推送不需要三平台空跑（本地已验）。
 # 要跑 CI 的三条路：打 v* tag 发版、网页/命令行手动 dispatch、开 PR。
 on:
   push:
@@ -17,13 +17,9 @@ permissions:
   contents: read
 
 jobs:
-  # ---------- Electron 应用：typecheck + build ----------
-  # verify-*.mjs 那套端到端依赖测试服务器/dind 夹具，不进 CI（见 MAINTENANCE.md）
-  app:
-    name: app typecheck+build (${{ matrix.os }})
-    env:
-      electron_config_cache: ${{ github.workspace }}/.cache/electron
-      ELECTRON_CACHE: ${{ github.workspace }}/.cache/electron
+  # ---------- 渲染层：typecheck + build ----------
+  web:
+    name: web typecheck+build (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -36,15 +32,6 @@ jobs:
         with:
           node-version: 24
           cache: npm
-
-      - name: 缓存 Electron 二进制
-        uses: actions/cache@v4
-        with:
-          path: |
-            .cache/electron
-          key: ${{ runner.os }}-electron-${{ hashFiles('package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-electron-
 
       # npm 12 默认 allow-remote=none，lockfile 里 zmodem.js 解析到 npmmirror 会被拒
       - name: 安装依赖（优先缓存）
@@ -88,17 +75,12 @@ jobs:
         run: node scripts/build-agent.mjs
 
   # ---------- 打包：tag（v*）发布到 Releases；手动触发只传 artifacts ----------
-  # mac 未配证书（electron-builder.yml identity: null），出未签名 dmg/zip
-
-  # 预建 Release：三个 pack job 并行时 electron-builder 各自「看不
-  # 到 release → POST 创建」，只有一个能成功，其余 422 already_exists
-  # 直接挂（v0.1.2 的 linux 就这么红的）。先在单独 job 里幂等建好，
-  # electron-builder 发现已存在就只传资产，不再抢。
+  # 预建 Release：多个发布 job 并行时可能出现创建竞争，先在单独 job 幂等建好。
   release-shell:
     name: 预建 Release（防并行创建竞争）
     # 与 package 同条件：被 skip 的 needs 会连坐 skip 掉 package（manual 触发也要打包）
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: [app, agent]
+    needs: [web, agent]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -124,7 +106,7 @@ jobs:
         # gh 显式 -R 指定仓库，避免依赖当前工作目录的仓库推断
         run: gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || gh release create "$TAG" -R "$REPO" --title "$TAG" --notes ""
 
-  # ---------- Go + Wails 桌面端：Windows 构建并发布（Electron 版已停用） ----------
+  # ---------- Go + Wails 桌面端：Windows 构建并发布 ----------
   package:
     name: package (windows / Go + Wails)
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
@@ -184,4 +166,86 @@ jobs:
             dist/Dox-*-windows-amd64.exe
             dist/latest.yml
             dist/whatsnew.json
+          if-no-files-found: error
+
+  # ---------- macOS：真实 macOS runner 跑 Go 测试（含钥匙串凭据）+ 构建 arm64/amd64 DMG ----------
+  macos:
+    name: macOS arm64/amd64 tests + DMG (unsigned)
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [web, agent]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: 安装依赖（优先缓存）
+        run: npm ci --prefer-offline --no-audit --no-fund
+        env:
+          npm_config_allow_remote: all
+
+      - name: 构建 dox-agent（Go 交叉编译）
+        run: node scripts/build-agent.mjs
+
+      - name: 构建渲染层（web/dist，供 Go embed）
+        run: npm run build:wails:web
+
+      - name: Go build / vet / test（macOS，含钥匙串凭据测试）
+        run: |
+          CGO_ENABLED=0 go build -tags purego ./...
+          CGO_ENABLED=0 go vet -tags purego ./...
+          CGO_ENABLED=0 go test -tags purego ./...
+
+      - name: 构建 macOS arm64 .app 与 DMG（purego，未签名）
+        run: |
+          npm run build:wails:mac
+          npm run build:wails:mac:dmg
+          version=$(node -p "require('./package.json').version")
+          mkdir -p dist
+          cp bin/dox.dmg "dist/Dox-${version}-macos-arm64.dmg"
+          ditto -c -k --sequesterRsrc --keepParent bin/dox.app "dist/Dox-${version}-macos-arm64.zip"
+
+      - name: 构建 macOS amd64 DMG（purego，未签名）
+        run: |
+          npm run build:wails:mac:intel:dmg
+          version=$(node -p "require('./package.json').version")
+          cp bin/dox.dmg "dist/Dox-${version}-macos-amd64.dmg"
+
+      - name: 校验 DMG 可挂载、包含 App 与 Applications 链接、架构正确
+        run: |
+          version=$(node -p "require('./package.json').version")
+          for arch in arm64 amd64; do
+            dmg="dist/Dox-${version}-macos-${arch}.dmg"
+            hdiutil verify "$dmg"
+            mnt=$(mktemp -d)
+            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
+            test -d "$mnt/dox.app"
+            test -L "$mnt/Applications"
+            binary_arch=$(lipo -archs "$mnt/dox.app/Contents/MacOS/dox")
+            echo "$dmg binary arch: $binary_arch"
+            if [ "$arch" = "arm64" ]; then
+              echo "$binary_arch" | grep -q "arm64"
+            else
+              echo "$binary_arch" | grep -q "x86_64"
+            fi
+            hdiutil detach "$mnt"
+            rmdir "$mnt"
+            shasum -a 256 "$dmg" | tee -a dist/SHA256SUMS-macos.txt
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dox-macos
+          path: |
+            dist/Dox-*-macos-*.dmg
+            dist/Dox-*-macos-arm64.zip
+            dist/SHA256SUMS-macos.txt
           if-no-files-found: error

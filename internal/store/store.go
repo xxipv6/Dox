@@ -15,9 +15,10 @@ import (
 	"github.com/google/uuid"
 )
 
-// ErrCredentialsNotMigrated is returned until T1.3 secret storage (Electron safeStorage /
-// OSCrypt -> Go) is implemented. It refuses to write plaintext credentials.
-var ErrCredentialsNotMigrated = errors.New("凭据保存尚未迁移到 Go 桌面端（T1.3）；现有密文会原样保留，请暂用 Electron 版保存密码")
+// ErrCredentialsNotMigrated is returned when credential storage is unavailable
+// (for example non-Windows platforms without a system keychain implementation).
+// It refuses to write plaintext credentials.
+var ErrCredentialsNotMigrated = errors.New("当前平台凭据加密不可用；现有密文会原样保留，请重新输入密码或更新凭据")
 
 // UserDataDir resolves the Electron userData directory for Dox.
 // DOX_USER_DATA_DIR overrides it (tests / smoke runs).

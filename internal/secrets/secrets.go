@@ -1,5 +1,6 @@
 // Package secrets mirrors Electron safeStorage secret storage for Dox.
 // Windows: Chromium OSCrypt v10 (AES-256-GCM key protected by DPAPI, stored in Local State).
+// macOS: AES-256-GCM key stored in the system Keychain (generic password item).
 // Stored Dox format: "enc:<base64(v10...)>" and the legacy fallback "plain:<base64>".
 package secrets
 
@@ -9,11 +10,8 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 )
@@ -23,19 +21,20 @@ const AuthDecryptFailed = "[AUTH_DECRYPT_FAILED]"
 
 var errDecrypt = errors.New(AuthDecryptFailed + " 保存的密码无法解密（系统钥匙串或应用身份已变更），请重新输入一次密码")
 
-// Store reads/writes encrypted secrets using the userData Local State key.
+// Store reads/writes encrypted secrets using the platform-protected master key.
 type Store struct {
-	dir string
+	dir     string
+	service string
 
 	mu  sync.Mutex
 	key []byte
 }
 
-func New(userDataDir string) *Store { return &Store{dir: userDataDir} }
+func New(userDataDir string) *Store {
+	return &Store{dir: userDataDir, service: platformKeyService()}
+}
 
-func (s *Store) localStatePath() string { return filepath.Join(s.dir, "Local State") }
-
-// loadKey returns the 32-byte OSCrypt key, creating Local State on first use (Windows only).
+// loadKey returns the 32-byte OSCrypt key, creating the platform key entry on first use.
 func (s *Store) loadKey() ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -122,92 +121,32 @@ func (s *Store) Decrypt(stored string) (string, error) {
 		}
 		return string(plain), nil
 	}
-	// Legacy Chromium DPAPI-only payload.
-	plain, err := dpapiUnprotect(buf)
+	// Legacy Chromium DPAPI-only payload (Windows).
+	plain, err := legacyUnprotect(buf)
 	if err != nil {
 		return "", errDecrypt
 	}
 	return string(plain), nil
 }
 
-// loadKeyLocked parses Local State os_crypt.encrypted_key, generating one if absent.
+// loadKeyLocked loads the platform key or generates and persists a new one.
 func (s *Store) loadKeyLocked() ([]byte, error) {
-	raw, err := os.ReadFile(s.localStatePath())
-	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
-		if key, err := keyFromLocalState(raw); err == nil && len(key) == 32 {
-			return key, nil
-		}
-	}
-	// Generate a fresh key and persist it in Chromium's Local State format.
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		return nil, err
-	}
-	blob, err := dpapiProtect(key)
+	key, found, err := s.loadPlatformKey()
 	if err != nil {
 		return nil, fmt.Errorf("系统凭据加密不可用: %w", err)
 	}
-	encKey := encodeBase64(append([]byte("DPAPI"), blob...))
-
-	doc := map[string]any{}
-	if len(bytes.TrimSpace(raw)) > 0 {
-		_ = json.Unmarshal(raw, &doc)
+	if found {
+		if len(key) != 32 {
+			return nil, errors.New("系统凭据密钥长度无效")
+		}
+		return key, nil
 	}
-	oc, _ := doc["os_crypt"].(map[string]any)
-	if oc == nil {
-		oc = map[string]any{}
-	}
-	oc["encrypted_key"] = encKey
-	if _, exists := oc["audit_enabled"]; !exists {
-		oc["audit_enabled"] = false
-	}
-	doc["os_crypt"] = oc
-
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	key = make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, err
+	if err := s.savePlatformKey(key); err != nil {
+		return nil, fmt.Errorf("系统凭据加密不可用: %w", err)
 	}
-	out = append(out, '\n')
-	tmp, err := os.CreateTemp(s.dir, ".Local State.tmp-*")
-	if err != nil {
-		return nil, err
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if _, err := tmp.Write(out); err != nil {
-		_ = tmp.Close()
-		return nil, err
-	}
-	if err := tmp.Close(); err != nil {
-		return nil, err
-	}
-	_ = os.Rename(tmpName, s.localStatePath())
 	return key, nil
 }
-
-func keyFromLocalState(raw []byte) ([]byte, error) {
-	var doc struct {
-		OSCrypt struct {
-			EncryptedKey string `json:"encrypted_key"`
-		} `json:"os_crypt"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, err
-	}
-	if doc.OSCrypt.EncryptedKey == "" {
-		return nil, errors.New("Local State 中没有 os_crypt.encrypted_key")
-	}
-	blob, err := base64.StdEncoding.DecodeString(doc.OSCrypt.EncryptedKey)
-	if err != nil {
-		return nil, err
-	}
-	if len(blob) < 5 || string(blob[:5]) != "DPAPI" {
-		return nil, errors.New("不支持的 encrypted_key 前缀")
-	}
-	return dpapiUnprotect(blob[5:])
-}
-
-func encodeBase64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }

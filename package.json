@@ -13,6 +13,10 @@
     "typecheck:web": "vue-tsc --noEmit -p tsconfig.web.json",
     "build:wails:web": "vite build --config vite.wails.config.ts",
     "build:wails": "node scripts/build-wails.mjs",
+    "build:wails:mac": "node scripts/build-wails.mjs -targets darwin/arm64 -tags purego",
+    "build:wails:mac:intel": "node scripts/build-wails.mjs -targets darwin/amd64 -tags purego",
+    "build:wails:mac:dmg": "node scripts/build-wails.mjs -targets darwin/arm64 -formats dmg -tags purego",
+    "build:wails:mac:intel:dmg": "node scripts/build-wails.mjs -targets darwin/amd64 -formats dmg -tags purego",
     "build:wails:release": "node scripts/build-wails-release.mjs"
   },
   "dependencies": {

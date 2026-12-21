@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -28,6 +29,7 @@ func TestPlainLegacyDecrypt(t *testing.T) {
 func TestEncryptDecryptRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	s := New(dir)
+	isolateTestStore(t, s)
 	ct, err := s.Encrypt("s3cr3t-密码")
 	if err != nil {
 		t.Skipf("platform encryption unavailable: %v", err)
@@ -40,15 +42,18 @@ func TestEncryptDecryptRoundTrip(t *testing.T) {
 	if len(raw) < 3 || string(raw[:3]) != "v10" {
 		t.Fatalf("ciphertext does not start with v10: %q", raw[:min(len(raw), 4)])
 	}
-	if _, err := os.Stat(filepath.Join(dir, "Local State")); err != nil {
-		t.Fatalf("Local State not created: %v", err)
+	if runtime.GOOS == "windows" {
+		if _, err := os.Stat(filepath.Join(dir, "Local State")); err != nil {
+			t.Fatalf("Local State not created: %v", err)
+		}
 	}
 	got, err := s.Decrypt(ct)
 	if err != nil || got != "s3cr3t-密码" {
 		t.Fatalf("decrypt = %q err=%v", got, err)
 	}
-	// a fresh Store instance re-loads the same Local State key
+	// a fresh Store instance re-loads the same platform key
 	s2 := New(dir)
+	s2.service = s.service
 	got, err = s2.Decrypt(ct)
 	if err != nil || got != "s3cr3t-密码" {
 		t.Fatalf("fresh store decrypt = %q err=%v", got, err)
@@ -67,6 +72,9 @@ func TestEncryptDecryptRoundTrip(t *testing.T) {
 }
 
 func TestLocalStatePreservesOtherKeys(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Local State key storage is Windows-only")
+	}
 	dir := t.TempDir()
 	seed := `{"os_crypt":{"audit_enabled":true},"uninstall_metrics":{"a":1}}`
 	if err := os.WriteFile(filepath.Join(dir, "Local State"), []byte(seed), 0o600); err != nil {
