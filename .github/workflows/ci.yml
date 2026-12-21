@@ -7,6 +7,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '可选：把本次 macOS 产物上传到已存在的 Release tag（例如 v0.2.8）'
+        required: false
+        default: ''
 
 # 同一分支的新推送取消在跑的旧 run，省 runner 时间
 concurrency:
@@ -174,6 +179,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: [web, agent]
     runs-on: macos-latest
+    permissions:
+      contents: write # 上传 macOS 资产到 Release
     steps:
       - uses: actions/checkout@v4
 
@@ -249,3 +256,15 @@ jobs:
             dist/Dox-*-macos-arm64.zip
             dist/SHA256SUMS-macos.txt
           if-no-files-found: error
+
+      - name: 上传 macOS 资产到 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          target="${RELEASE_TAG:-$TAG}"
+          gh release upload "$target" dist/Dox-*-macos-*.dmg dist/Dox-*-macos-arm64.zip dist/SHA256SUMS-macos.txt --clobber -R "$REPO"

@@ -53,13 +53,13 @@ Dox 是一个面向远程开发的桌面工作区：把 SSH 终端、SFTP 文件
 
 ## 下载与安装
 
-GitHub Releases 目前发布 Windows 安装包；CI 同时构建未签名 macOS DMG（Actions 产物）：
+GitHub Releases 发布 Windows 安装包与 macOS 未签名 DMG（待签名/公证）：
 
 | 平台 | 产物 | 状态 |
 | --- | --- | --- |
 | Windows | `Dox-<version>-windows-amd64.exe` | 构建与自动更新可用 |
-| macOS（Apple Silicon） | `Dox-<version>-macos-arm64.dmg` | CI 构建、挂载与架构校验通过；未签名，需在 macOS 实机完成 GUI 验收 |
-| macOS（Intel） | `Dox-<version>-macos-amd64.dmg` | CI 构建、挂载与架构校验通过；未签名 |
+| macOS（Apple Silicon） | `Dox-<version>-macos-arm64.dmg` | 构建、挂载与架构校验通过；未签名，需在 macOS 实机完成 GUI 验收 |
+| macOS（Intel） | `Dox-<version>-macos-amd64.dmg` | 构建、挂载与架构校验通过；未签名 |
 
 Windows 未签名安装包可能触发 SmartScreen，选择“仍要运行”。macOS 未签名应用首次打开需在“系统设置 → 隐私与安全性”中允许。
 

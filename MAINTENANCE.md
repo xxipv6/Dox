@@ -89,5 +89,5 @@ go test -race .
 ## 7. macOS 构建与验证
 
 - 交叉编译：`npm run build:wails:mac`（`-targets darwin/arm64 -tags purego`）在 Windows/Linux 主机即可产出 `bin/dox.app`；`npm run build:wails:mac:dmg` 可在任意平台用 Wails 纯 Go DMG 后端产出 `bin/dox.dmg`（包含 `dox.app` 与 `Applications` 链接）。
-- CI `macos` job 在 `macos-latest` 上运行 `CGO_ENABLED=0 go test -tags purego ./...`（包含真实 macOS 钥匙串凭据测试），构建 arm64/amd64 DMG，使用 `hdiutil verify`/挂载/`lipo -archs` 校验后上传 `dox-macos` artifact。
-- 尚未完成：真机 GUI 验收（窗口、WebKit、本地 shell）、Developer ID 签名与公证、Release 自动上传 macOS 资产；自动更新为 Windows 专用。
+- CI `macos` job 在 `macos-latest` 上运行 `CGO_ENABLED=0 go test -tags purego ./...`（包含真实 macOS 钥匙串凭据测试），构建 arm64/amd64 DMG，使用 `hdiutil verify`/挂载/`lipo -archs` 校验；tag 推送时自动上传到对应 Release，`workflow_dispatch` 可填写 `release_tag` 给已有 Release 补传 macOS 资产，同时上传 `dox-macos` artifact。
+- 尚未完成：真机 GUI 验收（窗口、WebKit、本地 shell）、Developer ID 签名与公证；自动更新为 Windows 专用。
