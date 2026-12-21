@@ -29,7 +29,8 @@ if (!existsSync(viteBin)) {
 console.log('[build-wails] 1/2 构建渲染层 -> web/dist')
 run(process.execPath, [viteBin, 'build', '--config', 'vite.wails.config.ts'])
 
-console.log('[build-wails] 2/2 wails3 build (v3.1.0)')
-run('go', ['run', 'github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0', 'build'], {
+const extraArgs = process.argv.slice(2)
+console.log('[build-wails] 2/2 wails3 build (v3.1.0)' + (extraArgs.length ? ' ' + extraArgs.join(' ') : ''))
+run('go', ['run', 'github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0', 'build', ...extraArgs], {
   WAILS_EXP_USE_WAKE: '1'
 })

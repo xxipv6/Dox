@@ -1,6 +1,6 @@
 /**
  * 生成应用图标 build/icon.png。
- * electron-builder 会自动把它转换成 .ico / .icns。
+ * Wails 会据此生成 .ico / .icns / .icns 等平台图标。
  * 纯 Node 实现（zlib + 手写 PNG 编码），无第三方依赖。
  *
  * 用法：

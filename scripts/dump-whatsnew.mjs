@@ -1,12 +1,12 @@
 /**
  * 把当前版本的更新公告导出成 release 资产 whatsnew.json。
  *
- * 旧版本发现新版时拉这个文件做「更新前展示」（main/updater.ts 的
+ * 旧版本发现新版时拉这个文件做「更新前展示」（Go 版 bridge_updater 的
  * fetchReleaseNotes；镜像与 GitHub 的 latest/download/ 都指得到它）。
  * 内容只有首条（当前版本）——拉的人只关心「新版是什么、改了什么」。
  *
  * 用法：node scripts/dump-whatsnew.mjs [输出路径=dist/whatsnew.json]
- * CI 发版（package job）在 electron-builder 发布后 gh release upload 它。
+ * CI 发版（package job）在构建完成后 gh release upload 它。
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
