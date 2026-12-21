@@ -293,21 +293,29 @@ func isDriveLetterPath(p string) bool {
 	return len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':'
 }
 
-// buildEnv merges os.Environ with shell-specific overrides. Names are matched
-// case-insensitively so Windows never receives duplicate Path/PATH entries.
+// buildEnv merges os.Environ, the current login-shell environment (Unix) and
+// shell-specific overrides. Names are matched case-insensitively so Windows
+// never receives duplicate Path/PATH entries.
 func buildEnv(extra map[string]string) []string {
-	base := os.Environ()
+	base := mergeEnv(os.Environ(), loginShellEnv())
 	if len(extra) == 0 && os.Getenv("TERM") == "" {
 		extra = map[string]string{"TERM": "xterm-256color"}
 	}
 	if len(extra) == 0 {
 		return base
 	}
-	drop := make(map[string]bool, len(extra))
-	for k := range extra {
+	return mergeEnv(base, extra)
+}
+
+func mergeEnv(base []string, overlay map[string]string) []string {
+	if len(overlay) == 0 {
+		return base
+	}
+	drop := make(map[string]bool, len(overlay))
+	for k := range overlay {
 		drop[strings.ToLower(k)] = true
 	}
-	out := make([]string, 0, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(overlay))
 	for _, kv := range base {
 		k, _, ok := strings.Cut(kv, "=")
 		if ok && drop[strings.ToLower(k)] {
@@ -315,13 +323,13 @@ func buildEnv(extra map[string]string) []string {
 		}
 		out = append(out, kv)
 	}
-	keys := make([]string, 0, len(extra))
-	for k := range extra {
+	keys := make([]string, 0, len(overlay))
+	for k := range overlay {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		out = append(out, k+"="+extra[k])
+		out = append(out, k+"="+overlay[k])
 	}
 	return out
 }

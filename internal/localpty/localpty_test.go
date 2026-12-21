@@ -252,3 +252,55 @@ func TestConnectUnknownShellFallsBackOrErrors(t *testing.T) {
 		_ = id
 	}
 }
+
+func TestParseEnvOutputIgnoresShellBanners(t *testing.T) {
+	out := "welcome banner\n.zshrc:3: command not found: pyenv\n" +
+		shellEnvMarker + "\r\n" +
+		"PATH=/opt/homebrew/bin:/usr/bin\x00PYENV_ROOT=/Users/test/.pyenv\x00" +
+		"MULTI=line1\nline2\x00INVALID-NAME=x\x00NOEQUALS\x00=empty\x00"
+	env := parseEnvOutput(out)
+	if env == nil {
+		t.Fatal("parseEnvOutput returned nil")
+	}
+	if env["PATH"] != "/opt/homebrew/bin:/usr/bin" {
+		t.Fatalf("PATH = %q", env["PATH"])
+	}
+	if env["PYENV_ROOT"] != "/Users/test/.pyenv" {
+		t.Fatalf("PYENV_ROOT = %q", env["PYENV_ROOT"])
+	}
+	if env["MULTI"] != "line1\nline2" {
+		t.Fatalf("MULTI = %q", env["MULTI"])
+	}
+	if _, ok := env["INVALID-NAME"]; ok {
+		t.Fatal("invalid env name accepted")
+	}
+	if len(env) != 3 {
+		t.Fatalf("unexpected env entries: %#v", env)
+	}
+	if parseEnvOutput("no marker here") != nil {
+		t.Fatal("output without marker must fail")
+	}
+}
+
+func TestMergeEnvOverridesAndDeduplicates(t *testing.T) {
+	merged := mergeEnv(
+		[]string{"PATH=/usr/bin", "keep=1", "Overlay=old"},
+		map[string]string{"PATH": "/opt/homebrew/bin:/usr/bin", "overlay": "new", "ADD": "x"},
+	)
+	counts := map[string]int{}
+	values := map[string]string{}
+	for _, kv := range merged {
+		k, v, _ := strings.Cut(kv, "=")
+		counts[strings.ToLower(k)]++
+		values[strings.ToLower(k)] = v
+	}
+	if counts["path"] != 1 || values["path"] != "/opt/homebrew/bin:/usr/bin" {
+		t.Fatalf("PATH entries = %d value %q", counts["path"], values["path"])
+	}
+	if counts["overlay"] != 1 || values["overlay"] != "new" {
+		t.Fatalf("Overlay entries = %d value %q", counts["overlay"], values["overlay"])
+	}
+	if values["keep"] != "1" || values["add"] != "x" {
+		t.Fatalf("unexpected merged env: %#v", values)
+	}
+}

@@ -25,6 +25,9 @@ var webAssets embed.FS
 //go:embed internal/localpty/scripts/dox-profile.ps1 internal/localpty/scripts/dox-bashrc.sh internal/localpty/scripts/dox-zshrc.zsh internal/localpty/scripts/dox-fish.fish
 var integrationScripts embed.FS
 
+//go:embed build/icon.png
+var appIcon []byte
+
 // writeIntegrationScripts materialises shell integration scripts into userData,
 // mirroring Electron's ensureScripts() layout so zsh ZDOTDIR passthrough works.
 func writeIntegrationScripts(dataDir string) localpty.Scripts {
@@ -94,6 +97,29 @@ func backgroundColor(dataDir string) application.RGBA {
 	return application.NewRGB(248, 250, 255)
 }
 
+// windowOptions builds the main window options. Windows/Linux use a frameless
+// window with renderer-drawn controls; macOS keeps the native titled frame with
+// hiddenInset so AppKit draws the traffic lights while the Vue title bar fills
+// the full-size content area and handles dragging via --wails-draggable.
+func windowOptions(goos string, bg application.RGBA) application.WebviewWindowOptions {
+	opts := application.WebviewWindowOptions{
+		Title:            "Dox",
+		Width:            1440,
+		Height:           900,
+		MinWidth:         960,
+		MinHeight:        600,
+		URL:              "/",
+		EnableFileDrop:   true,
+		BackgroundColour: bg,
+	}
+	if goos == "darwin" {
+		opts.Mac = application.MacWindow{TitleBar: application.MacTitleBarHiddenInset}
+	} else {
+		opts.Frameless = true
+	}
+	return opts
+}
+
 func main() {
 	if handled, code := handleUpdaterHelper(os.Args); handled {
 		os.Exit(code)
@@ -130,6 +156,7 @@ func main() {
 	app := application.New(application.Options{
 		Name:        "Dox",
 		Description: "Dox - 跨平台 SSH 终端与 SFTP 文件管理器",
+		Icon:        appIcon,
 		Services: []application.Service{
 			application.NewService(bridge),
 		},
@@ -151,17 +178,7 @@ func main() {
 	})
 	bridge.app = app
 
-	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title:            "Dox",
-		Width:            1440,
-		Height:           900,
-		MinWidth:         960,
-		MinHeight:        600,
-		URL:              "/",
-		Frameless:        true,
-		EnableFileDrop:   true,
-		BackgroundColour: backgroundColor(dataDir),
-	})
+	win := app.Window.NewWithOptions(windowOptions(runtime.GOOS, backgroundColor(dataDir)))
 	bridge.window = win
 
 	win.OnWindowEvent(events.Common.WindowRuntimeReady, func(e *application.WindowEvent) {

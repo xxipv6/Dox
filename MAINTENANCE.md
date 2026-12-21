@@ -52,7 +52,7 @@ go test -race .
 
 ## 4. 代码地图
 
-- `main.go`：Wails 应用启动、窗口、WebView 用户数据、嵌入渲染层、嵌入 `internal/localpty/scripts/` shell integration 脚本。
+- `main.go`：Wails 应用启动、窗口（Windows/Linux 无边框；macOS 保留原生 `hiddenInset` 红绿灯标题栏）、WebView 用户数据、嵌入渲染层、`build/icon.png` 应用图标与 `internal/localpty/scripts/` shell integration 脚本。
 - `bridge*.go`：渲染层通过唯一绑定方法 `main.DoxBridge.Call(method,argsJSON)` 调用；事件通过 `dox:event` 发回。
   - `bridge.go`：方法分发、设置、生命周期钩子。
   - `bridge_ssh.go`、`bridge_files_remote.go`、`bridge_files.go`：SSH/SFTP/本地文件。
@@ -65,7 +65,7 @@ go test -race .
 - `internal/forward`：本地/远程转发、容器 tunnel 后端。
 - `internal/search`：SSH/容器/本地搜索（agent ≥0.7.0，本机 node 兜底）。
 - `internal/secrets`：Windows DPAPI/OSCrypt（`Local State`）；macOS 系统钥匙串（`/usr/bin/security`，默认 service `com.dox.terminal` / account `os-crypt-key`）；Linux 返回未实现错误，禁止回退明文。`DOX_KEYCHAIN_SERVICE` 仅供测试隔离使用。
-- `internal/localpty`：本地 shell 检测、PTY 会话、chunk 批处理；`internal/localpty/scripts` 为 shell integration 脚本。
+- `internal/localpty`：本地 shell 检测、PTY 会话、chunk 批处理；Unix 启动终端前合并一次 login+interactive shell 环境（恢复 Homebrew/pyenv 的 PATH 等，10s 缓存与失败熔断）；`internal/localpty/scripts` 为 shell integration 脚本。
 - `agent/`：独立 Go module，编译成静态二进制嵌入桌面端。
 - `src/renderer`、`src/shared`：Vue 界面与类型；渲染层只通过 `window.api` 访问能力（桥接在 `src/renderer/src/wails-api-bridge.ts`）。
 
@@ -88,6 +88,7 @@ go test -race .
 
 ## 7. macOS 构建与验证
 
+- 应用图标统一由 `wails.yaml` 的 `project.icon: build/icon.png` 生成（`.icns`/`.ico` 与 `.app/Contents/Resources/icons.icns`），不要改回 Wails 默认图标。
 - 交叉编译：`npm run build:wails:mac`（`-targets darwin/arm64 -tags purego`）在 Windows/Linux 主机即可产出 `bin/dox.app`；`npm run build:wails:mac:dmg` 可在任意平台用 Wails 纯 Go DMG 后端产出 `bin/dox.dmg`（包含 `dox.app` 与 `Applications` 链接）。
 - CI `macos` job 在 `macos-latest` 上运行 `CGO_ENABLED=0 go test -tags purego ./...`（包含真实 macOS 钥匙串凭据测试），构建 arm64/amd64 DMG，使用 `hdiutil verify`/挂载/`lipo -archs` 校验；tag 推送时自动上传到对应 Release，`workflow_dispatch` 可填写 `release_tag` 给已有 Release 补传 macOS 资产，同时上传 `dox-macos` artifact。
 - 尚未完成：真机 GUI 验收（窗口、WebKit、本地 shell）、Developer ID 签名与公证；自动更新为 Windows 专用。

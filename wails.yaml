@@ -4,5 +4,6 @@ project:
   product_name: Dox
   identifier: com.dox.terminal
   version: 0.2.8
+  icon: build/icon.png
 frontend:
   disabled: true

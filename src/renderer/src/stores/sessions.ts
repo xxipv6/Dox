@@ -15,7 +15,7 @@ import type {
   TermSize
 } from '@shared/types'
 import { useSettingsStore } from './settings'
-import { errorText } from '../utils/errors'
+import { errorText, rawErrorText } from '../utils/errors'
 import { seedTermSize } from '../utils/termSize'
 import { resolveTransportConnection } from '../utils/transportLifecycle'
 import { planSshConnection, presentSshConnectionError } from '../utils/sshConnection'
@@ -309,6 +309,7 @@ export const useSessionStore = defineStore('sessions', () => {
     } catch (err) {
       if (!expandedDevices.has(savedId)) return
       deviceContainers[savedId] = { status: 'error', list: [], error: errorText(err) }
+      requestEditIfDecryptFailed(err, savedId)
     }
   }
 
@@ -342,6 +343,7 @@ export const useSessionStore = defineStore('sessions', () => {
       const pane = newPane()
       pane.status = 'error'
       pane.error = errorText(err)
+      requestEditIfDecryptFailed(err, saved.id)
       const tab = reactive<SessionTab>({
         tabId: `tab-${++tabSeq}`,
         title: `容器 · ${box.name}`,
@@ -377,6 +379,7 @@ export const useSessionStore = defineStore('sessions', () => {
       } catch (err) {
         pane.status = 'error'
         pane.error = errorText(err)
+        requestEditIfDecryptFailed(err, tab.container?.originSavedId)
         return
       }
     }
@@ -388,6 +391,13 @@ export const useSessionStore = defineStore('sessions', () => {
 
   function requestEditSession(saved: SavedSession): void {
     editSessionRequest.value = saved
+  }
+
+  /** 已保存设备解密失败（如钥匙串密钥变更）时自动弹出编辑框，重输密码即恢复。 */
+  function requestEditIfDecryptFailed(err: unknown, savedId?: string): void {
+    if (!savedId || !rawErrorText(err).includes(AUTH_DECRYPT_FAILED)) return
+    const saved = savedSessions.value.find((item) => item.id === savedId)
+    if (saved) requestEditSession(saved)
   }
 
   function clearEditSessionRequest(): void {
@@ -550,9 +560,9 @@ export const useSessionStore = defineStore('sessions', () => {
       // 终端 cwd，否则下一次自动保存会把快照里的目录抹掉。
       if (tab.kind === 'local' && cwd) setTermCwd(sessionId, cwd)
     } catch (err) {
-      const presented = presentSshConnectionError(errorText(err), !!tab.savedSessionId, AUTH_DECRYPT_FAILED)
+      const presented = presentSshConnectionError(rawErrorText(err), !!tab.savedSessionId, AUTH_DECRYPT_FAILED)
       pane.status = 'error'
-      pane.error = presented.message
+      pane.error = errorText(err)
       if (presented.decryptFailed && tab.savedSessionId) {
         const saved = savedSessions.value.find((item) => item.id === tab.savedSessionId)
         // 密文解不开（钥匙串身份变更）：重输密码并重存后，后续 saved 连接即自愈。

@@ -236,6 +236,7 @@ jobs:
             hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
             test -d "$mnt/dox.app"
             test -L "$mnt/Applications"
+            test -f "$mnt/dox.app/Contents/Resources/icons.icns"
             binary_arch=$(lipo -archs "$mnt/dox.app/Contents/MacOS/dox")
             echo "$dmg binary arch: $binary_arch"
             if [ "$arch" = "arm64" ]; then
