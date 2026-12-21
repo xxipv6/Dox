@@ -298,13 +298,27 @@ func isDriveLetterPath(p string) bool {
 // never receives duplicate Path/PATH entries.
 func buildEnv(extra map[string]string) []string {
 	base := mergeEnv(os.Environ(), loginShellEnv())
-	if len(extra) == 0 && os.Getenv("TERM") == "" {
-		extra = map[string]string{"TERM": "xterm-256color"}
+	// GUI launches (Finder/Dock on macOS) have no TERM, and loginShellEnv may
+	// not supply one either. Without it zsh-based sessions print
+	// "TERM environment variable not set". Add the default whenever the merged
+	// env lacks a non-empty TERM, even when extra already has entries (ZDOTDIR).
+	if !hasNonEmptyEnv(base, "TERM") {
+		base = mergeEnv(base, map[string]string{"TERM": "xterm-256color"})
 	}
 	if len(extra) == 0 {
 		return base
 	}
 	return mergeEnv(base, extra)
+}
+
+func hasNonEmptyEnv(env []string, name string) bool {
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, name) && v != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeEnv(base []string, overlay map[string]string) []string {

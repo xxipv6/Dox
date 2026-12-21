@@ -162,7 +162,10 @@ func versionOlder(a, b string) bool {
 func updaterChannelFile() string {
 	switch PlatformName() {
 	case "darwin":
-		return "latest-mac.yml"
+		// macOS 只做轻量版本检查（不自动安装）。发布流程只产 latest.yml
+		//（Windows 清单），没有 latest-mac.yml；沿用 latest.yml 的 version 字段，
+		// 否则轻量检查永远 404。
+		return "latest.yml"
 	case "win32":
 		return "latest.yml"
 	default:

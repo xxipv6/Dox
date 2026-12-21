@@ -42,7 +42,7 @@ func probeBase(scripts Scripts) []ShellInfo {
 			if scripts.Fish != "" {
 				info.Integrated = true
 				info.Integration = "fish"
-				info.args = []string{"-i", "-C", "source " + scripts.Fish}
+				info.args = []string{"-i", "-C", "source " + fishQuote(scripts.Fish)}
 			}
 		}
 		list = append(list, info)
@@ -68,6 +68,12 @@ func probeBase(scripts Scripts) []ShellInfo {
 		}
 	}
 	return list
+}
+
+// fishQuote single-quotes a path for fish. macOS userData lives under
+// "~/Library/Application Support", so an unquoted source path splits on the space.
+func fishQuote(s string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
 }
 
 func probeWSL() []ShellInfo { return nil }

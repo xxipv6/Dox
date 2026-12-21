@@ -207,9 +207,30 @@ func main() {
 			win.Hide()
 		})
 		app.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(e *application.ApplicationEvent) {
+			win.Restore()
 			win.Show()
 			win.Focus()
 		})
+
+		// macOS 应用菜单沿用 Electron 版的约定：⌘W 关标签（菜单加速键优先于
+		// 网页，渲染层收不到 keydown），⌘⇧W 关窗口；不挂 Wails 默认菜单，
+		// 否则会多出 Help → Learn More（把主窗口导航到 wails.io）和 Reload。
+		menu := app.Menu.New()
+		menu.AddRole(application.AppMenu)
+		fileMenu := menu.AddSubmenu("文件")
+		fileMenu.Add("关闭标签").
+			SetAccelerator("CmdOrCtrl+W").
+			OnClick(func(*application.Context) {
+				bridge.emit("menu:closeTab")
+			})
+		fileMenu.Add("关闭窗口").
+			SetAccelerator("CmdOrCtrl+Shift+W").
+			OnClick(func(*application.Context) {
+				win.Close()
+			})
+		menu.AddRole(application.EditMenu)
+		menu.AddRole(application.WindowMenu)
+		app.Menu.Set(menu)
 	}
 
 	win.OnWindowEvent(events.Common.WindowRuntimeReady, func(e *application.WindowEvent) {
