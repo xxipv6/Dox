@@ -198,6 +198,20 @@ func main() {
 	win := app.Window.NewWithOptions(desktop.WindowOptions(runtime.GOOS, backgroundColor(dataDir)))
 	bridge.attachWindow(win)
 
+	// macOS：点红绿灯关闭只隐藏窗口，不销毁。Wails 默认会把窗口从 WindowManager
+	// 移除，之后点 Dock 图标触发 applicationShouldHandleReopen 时找不到可显示的
+	// 窗口，表现为「点了图标打不开」。隐藏还能保留终端/SSH 会话。
+	if runtime.GOOS == "darwin" {
+		win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+			e.Cancel()
+			win.Hide()
+		})
+		app.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(e *application.ApplicationEvent) {
+			win.Show()
+			win.Focus()
+		})
+	}
+
 	win.OnWindowEvent(events.Common.WindowRuntimeReady, func(e *application.WindowEvent) {
 		bridge.markRuntimeReady()
 	})
