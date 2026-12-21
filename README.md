@@ -86,7 +86,7 @@ npm run build:wails:release      # 生成 dist/Dox-<version>-windows-amd64.exe +
 go vet ./...
 go test ./...
 go test -race ./internal/forward ./internal/agent ./internal/search ./internal/container ./internal/transfer ./internal/localfs ./internal/sshsvc ./internal/localpty
-go test -race .
+go test -race ./internal/desktop
 ```
 
 远程实机测试（可选）：设置 `DOX_TEST_HOST` / `DOX_TEST_USER` / `DOX_TEST_PASS` 后运行 `go test -run TestIntegrationSSH .` 和 `go test -run TestIntegrationContainer .`（后者需要在测试机上有可写的隔离测试容器）。
@@ -109,7 +109,7 @@ go test -race .
 
 ```text
 main.go                  Wails 启动入口、窗口、嵌入渲染层与 shell integration 脚本
-bridge*.go               DoxBridge：对外 Call 方法（会话、SFTP、容器、转发、搜索、传输、更新等）
+internal/desktop/        桌面应用层：DoxBridge、会话/SFTP/容器/转发/搜索/传输/更新、平台适配与测试
 internal/
   agent/                 dox-agent 管理器（SSH/容器 serve 通道）
   container/             容器列表、shell、镜像与嵌套 runtime

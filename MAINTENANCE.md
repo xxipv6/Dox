@@ -33,7 +33,7 @@ go build ./...
 go vet ./...
 go test ./...
 go test -race ./internal/forward ./internal/agent ./internal/search ./internal/container ./internal/transfer ./internal/localfs ./internal/sshsvc ./internal/localpty
-go test -race .
+go test -race ./internal/desktop
 ```
 
 - 远端 SSH 集成：设置 `DOX_TEST_HOST/DOX_TEST_USER/DOX_TEST_PASS` 后运行 `go test -run TestIntegrationSSH -v .`；容器集成同样需要测试主机与隔离容器（`TestIntegrationContainer` 会选一台运行中容器，谨慎在共享主机使用，优先写临时隔离测试）。
@@ -52,13 +52,14 @@ go test -race .
 
 ## 4. 代码地图
 
-- `main.go`：Wails 应用启动、窗口（Windows/Linux 无边框；macOS 保留原生 `hiddenInset` 红绿灯标题栏）、WebView 用户数据、嵌入渲染层、`build/icon.png` 应用图标与 `internal/localpty/scripts/` shell integration 脚本。
-- `bridge*.go`：渲染层通过唯一绑定方法 `main.DoxBridge.Call(method,argsJSON)` 调用；事件通过 `dox:event` 发回。
+- `main.go`：Wails 应用启动、窗口（Windows/Linux 无边框；macOS 保留原生 `hiddenInset` 红绿灯标题栏）、WebView 用户数据、嵌入渲染层/`build/icon.png`/dox-agent 二进制与 shell integration 脚本。
+- `internal/desktop/`：桌面应用层，渲染层通过唯一绑定方法 `main.DoxBridge.Call(method,argsJSON)` 调用（包 main 的薄适配器）；事件通过 `dox:event` 发回。
   - `bridge.go`：方法分发、设置、生命周期钩子。
   - `bridge_ssh.go`、`bridge_files_remote.go`、`bridge_files.go`：SSH/SFTP/本地文件。
   - `bridge_container.go`、`bridge_container_archive.go`：容器列表/shell/文件、agent 分块直传、归档流、raw-tar 下载。
   - `bridge_transfer.go` + `internal/transfer`：传输队列（SFTP、tar 整流、容器）。
   - `bridge_compose.go`、`bridge_forward.go`、`bridge_search.go`、`bridge_ai.go`、`bridge_updater.go`、`bridge_cli.go`。
+  - `window.go`、`platform*.go`、`updater_wait*.go`：窗口选项与平台适配。
 - `internal/agent`：dox-agent 管理器；单飞建立 serve 通道、幂等 watch、SSH 生命周期 `Invalidate/Rebuild`、可靠卸载、archive/tunnel 事件分发。
 - `internal/sshsvc`：SSH 会话、跳板、60s 握手超时、per-generation keepalive、宿主断开后容器 exec 通道孤儿保活。
 - `internal/container`：嵌套容器链、legacy 格式降级、shell 探测分类、镜像操作。

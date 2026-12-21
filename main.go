@@ -14,6 +14,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 
+	"github.com/xxipv6/Dox/internal/desktop"
 	"github.com/xxipv6/Dox/internal/localpty"
 	"github.com/xxipv6/Dox/internal/secrets"
 	"github.com/xxipv6/Dox/internal/store"
@@ -27,6 +28,39 @@ var integrationScripts embed.FS
 
 //go:embed build/icon.png
 var appIcon []byte
+
+// The bundled dox-agent binaries are embedded into the desktop binary so
+// opt-in "remote assistant" installation works without external resources.
+//
+//go:embed build/agent/dox-agent-linux-amd64
+var agentLinuxAMD64 []byte
+
+//go:embed build/agent/dox-agent-linux-arm64
+var agentLinuxARM64 []byte
+
+//go:embed build/agent/version.txt
+var bundledAgentVersionRaw string
+
+// DoxBridge is the single Wails-bound service exposed to the renderer.
+// It delegates to internal/desktop so package main stays a thin platform shell.
+type DoxBridge struct {
+	inner *desktop.DoxBridge
+}
+
+// Call is the only exported method: Call(method, argsJSON) -> resultJSON.
+func (b *DoxBridge) Call(method string, argsJSON string) (string, error) {
+	return b.inner.Call(method, argsJSON)
+}
+
+func (b *DoxBridge) attachApp(app *application.App)                 { b.inner.AttachApp(app) }
+func (b *DoxBridge) attachWindow(window *application.WebviewWindow) { b.inner.AttachWindow(window) }
+func (b *DoxBridge) markRuntimeReady()                              { b.inner.MarkRuntimeReady() }
+func (b *DoxBridge) emit(channel string, args ...any)               { b.inner.Emit(channel, args...) }
+func (b *DoxBridge) handleSecondInstance(data application.SecondInstanceData) {
+	b.inner.HandleSecondInstance(data)
+}
+func (b *DoxBridge) setBootArgs(args []string) { b.inner.SetBootArgs(args) }
+func (b *DoxBridge) shutdown()                 { b.inner.Shutdown() }
 
 // writeIntegrationScripts materialises shell integration scripts into userData,
 // mirroring Electron's ensureScripts() layout so zsh ZDOTDIR passthrough works.
@@ -90,38 +124,15 @@ func backgroundColor(dataDir string) application.RGBA {
 		var s struct {
 			UITheme string `json:"uiTheme"`
 		}
-		if json.Unmarshal(raw, &s) == nil && (s.UITheme == "dark" || (s.UITheme == "system" && systemPrefersDark())) {
+		if json.Unmarshal(raw, &s) == nil && (s.UITheme == "dark" || (s.UITheme == "system" && desktop.SystemPrefersDark())) {
 			return application.NewRGB(11, 18, 32)
 		}
 	}
 	return application.NewRGB(248, 250, 255)
 }
 
-// windowOptions builds the main window options. Windows/Linux use a frameless
-// window with renderer-drawn controls; macOS keeps the native titled frame with
-// hiddenInset so AppKit draws the traffic lights while the Vue title bar fills
-// the full-size content area and handles dragging via --wails-draggable.
-func windowOptions(goos string, bg application.RGBA) application.WebviewWindowOptions {
-	opts := application.WebviewWindowOptions{
-		Title:            "Dox",
-		Width:            1440,
-		Height:           900,
-		MinWidth:         960,
-		MinHeight:        600,
-		URL:              "/",
-		EnableFileDrop:   true,
-		BackgroundColour: bg,
-	}
-	if goos == "darwin" {
-		opts.Mac = application.MacWindow{TitleBar: application.MacTitleBarHiddenInset}
-	} else {
-		opts.Frameless = true
-	}
-	return opts
-}
-
 func main() {
-	if handled, code := handleUpdaterHelper(os.Args); handled {
+	if handled, code := desktop.HandleUpdaterHelper(os.Args); handled {
 		os.Exit(code)
 	}
 	startedAt := time.Now()
@@ -139,9 +150,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	bridge := newBridge(st, secrets.New(dataDir), startedAt, writeIntegrationScripts(dataDir))
-	nativeCfg := map[string]any{"platform": platformName()}
-	if build := windowsBuildNumber(); build != nil {
+	bridge := &DoxBridge{inner: desktop.NewBridge(
+		st,
+		secrets.New(dataDir),
+		startedAt,
+		writeIntegrationScripts(dataDir),
+		desktop.AgentAssets{AMD64: agentLinuxAMD64, ARM64: agentLinuxARM64, Version: bundledAgentVersionRaw},
+	)}
+	nativeCfg := map[string]any{"platform": desktop.PlatformName()}
+	if build := desktop.WindowsBuildNumber(); build != nil {
 		nativeCfg["windowsBuildNumber"] = *build
 	}
 
@@ -176,15 +193,13 @@ func main() {
 			bridge.shutdown()
 		},
 	})
-	bridge.app = app
+	bridge.attachApp(app)
 
-	win := app.Window.NewWithOptions(windowOptions(runtime.GOOS, backgroundColor(dataDir)))
-	bridge.window = win
+	win := app.Window.NewWithOptions(desktop.WindowOptions(runtime.GOOS, backgroundColor(dataDir)))
+	bridge.attachWindow(win)
 
 	win.OnWindowEvent(events.Common.WindowRuntimeReady, func(e *application.WindowEvent) {
-		bridge.mu.Lock()
-		bridge.runtimeAt = time.Now()
-		bridge.mu.Unlock()
+		bridge.markRuntimeReady()
 	})
 	win.OnWindowEvent(events.Common.WindowMaximise, func(e *application.WindowEvent) {
 		bridge.emit("window:state", map[string]any{"maximized": true})
@@ -214,9 +229,6 @@ func main() {
 
 	if err := app.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "application.Run:", err)
-		if runtime.GOOS == "windows" {
-			os.Exit(1)
-		}
 		os.Exit(1)
 	}
 }
