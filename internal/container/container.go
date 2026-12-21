@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/xxipv6/Dox/internal/localenv"
 	"github.com/xxipv6/Dox/internal/procutil"
 	"github.com/xxipv6/Dox/internal/sshsvc"
 )
@@ -81,9 +82,10 @@ type ImageDfRow struct {
 }
 
 type ExecOut struct {
-	Stdout string
-	Stderr string
-	Code   int
+	Stdout    string
+	Stderr    string
+	Code      int
+	Truncated bool
 }
 
 type Options struct {
@@ -91,20 +93,33 @@ type Options struct {
 	EmitImage func(sessionID string, ev map[string]any)
 }
 
+type nestedRuntime struct {
+	binary  string
+	runtime string
+	legacy  bool
+}
+
 type Manager struct {
 	opts Options
 
 	mu           sync.Mutex
 	binaries     map[string]string
+	nested       map[string]nestedRuntime
+	shellCache   map[string]string
 	pulls        map[string]func()
 	pullCanceled map[string]bool
 }
 
 func NewManager(opts Options) *Manager {
-	return &Manager{opts: opts, binaries: map[string]string{}, pulls: map[string]func(){}, pullCanceled: map[string]bool{}}
+	return &Manager{
+		opts: opts, binaries: map[string]string{}, nested: map[string]nestedRuntime{},
+		shellCache: map[string]string{}, pulls: map[string]func(){}, pullCanceled: map[string]bool{},
+	}
 }
 
 func IsLocal(sessionID string) bool { return sessionID == "local" }
+
+func ValidTarget(name string) bool { return targetRe.MatchString(name) }
 
 func assertTarget(name string) (string, error) {
 	if !targetRe.MatchString(name) {
@@ -128,7 +143,7 @@ func shQuote(s string) string {
 // LocalRuntime finds docker or podman on the local machine.
 func LocalRuntime() string {
 	for _, name := range []string{"docker", "podman"} {
-		if p, err := exec.LookPath(name); err == nil {
+		if p, err := localenv.LookPath(name); err == nil {
 			return p
 		}
 	}
@@ -148,7 +163,7 @@ func (m *Manager) remoteCapture(sessionID, cmd string, timeout time.Duration) (E
 		return ExecOut{}, errors.New("会话已断开")
 	}
 	res, err := sshsvc.RunCapture(client, cmd, timeout, 8*1024*1024)
-	out := ExecOut{Stdout: res.Stdout, Stderr: res.Stderr, Code: res.Code}
+	out := ExecOut{Stdout: res.Stdout, Stderr: res.Stderr, Code: res.Code, Truncated: res.Truncated}
 	if err != nil {
 		var ee *sshsvc.ExitError
 		if errors.As(err, &ee) {
@@ -275,15 +290,15 @@ func parseRow(line string, legacy bool) (ContainerInfo, bool) {
 	if len(fields) < 3 {
 		return ContainerInfo{}, false
 	}
-	id := fields[0]
+	id := strings.TrimSpace(fields[0])
 	if len(id) > 12 {
 		id = id[:12]
 	}
-	name := fields[1]
-	img := fields[2]
+	name := strings.TrimSpace(strings.Split(fields[1], ",")[0])
+	img := strings.TrimSpace(fields[2])
 	status := ""
 	if len(fields) > 3 {
-		status = strings.Join(fields[3:], "\t")
+		status = strings.TrimSpace(strings.Join(fields[3:], "\t"))
 	}
 	state := "other"
 	lower := strings.ToLower(status)
@@ -341,6 +356,156 @@ func parseRows(stdout string, legacy bool) ([]ContainerInfo, int) {
 	return all, stopped
 }
 
+func shouldDowngradeFormat(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, k := range []string{"template", "format", "unrecognized", "unknown", "invalid"} {
+		if strings.Contains(lower, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) nestedKey(sessionID string, chain []string) string {
+	return sessionID + "::" + strings.Join(chain, "::")
+}
+
+func (m *Manager) setNested(sessionID string, chain []string, rt nestedRuntime) {
+	m.mu.Lock()
+	m.nested[m.nestedKey(sessionID, chain)] = rt
+	m.mu.Unlock()
+}
+
+func (m *Manager) getNested(sessionID string, chain []string) (nestedRuntime, bool) {
+	m.mu.Lock()
+	rt, ok := m.nested[m.nestedKey(sessionID, chain)]
+	m.mu.Unlock()
+	return rt, ok
+}
+
+func runtimeName(binary string) string {
+	if strings.Contains(strings.ToLower(binary), "podman") {
+		return "podman"
+	}
+	return "docker"
+}
+
+func listArgsFor(legacy bool) []string {
+	if legacy {
+		return []string{"ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}"}
+	}
+	return []string{"ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}"}
+}
+
+// nestedArgv wraps innerArgv in docker exec hops. hops[i] is the runtime binary
+// used to exec into chain[i] (hops[0] = host/outer runtime).
+func nestedArgv(chain []string, hops []string, innerArgv []string, interactive bool) []string {
+	argv := append([]string(nil), innerArgv...)
+	for i := len(chain) - 1; i >= 0; i-- {
+		prefix := []string{hops[i], "exec"}
+		if interactive {
+			prefix = append(prefix, "-it")
+		} else {
+			prefix = append(prefix, "-i")
+		}
+		prefix = append(prefix, chain[i])
+		argv = append(prefix, argv...)
+	}
+	return argv
+}
+
+func (m *Manager) runRawArgv(sessionID string, argv []string, timeout time.Duration) (ExecOut, error) {
+	if IsLocal(sessionID) {
+		return localCapture(argv[0], timeout, argv[1:]...)
+	}
+	return m.remoteCapture(sessionID, shellJoin(argv), timeout)
+}
+
+func (m *Manager) listNested(sessionID string, chain []string) ProbeResult {
+	outer, err := m.topBinary(sessionID)
+	if err != nil {
+		return ProbeResult{OK: false, Reason: "no-binary", Message: err.Error()}
+	}
+	hops := []string{outer}
+	for i := 0; i < len(chain)-1; i++ {
+		rt, ok := m.getNested(sessionID, chain[:i+1])
+		if !ok {
+			return ProbeResult{OK: false, Reason: "no-binary", Message: "嵌套容器运行时未就绪，请先刷新上层容器列表"}
+		}
+		hops = append(hops, rt.binary)
+	}
+	viaName := chain[len(chain)-1]
+	cached, hasCached := m.getNested(sessionID, chain)
+	candidates := []string{"docker", "podman"}
+	legacy := false
+	if hasCached {
+		candidates = []string{cached.binary}
+		legacy = cached.legacy
+	}
+	lastMsg := ""
+	for _, innerBin := range candidates {
+		for attempt := 0; attempt < 2; attempt++ {
+			inner := append([]string{innerBin}, listArgsFor(legacy || attempt == 1)...)
+			argv := nestedArgv(chain, hops, inner, false)
+			out, err := m.runRawArgv(sessionID, argv, 15*time.Second)
+			if err == nil {
+				containers, stopped := parseRows(out.Stdout, legacy || attempt == 1)
+				rt := runtimeName(innerBin)
+				m.setNested(sessionID, chain, nestedRuntime{binary: innerBin, runtime: rt, legacy: legacy || attempt == 1})
+				res := &ContainerList{Runtime: rt, Binary: innerBin, Containers: containers, StoppedCount: stopped}
+				if attempt == 1 {
+					res.FormatDowngraded = true
+				}
+				return ProbeResult{OK: true, List: res}
+			}
+			raw := out.Stderr + " " + out.Stdout + " " + err.Error()
+			lower := strings.ToLower(raw)
+			if strings.Contains(lower, "executable file not found") || strings.Contains(lower, "not found in $path") {
+				lastMsg = raw
+				break
+			}
+			if strings.Contains(lower, "cannot connect to the docker daemon") || strings.Contains(lower, "is the docker daemon running") {
+				return ProbeResult{OK: false, Reason: "daemon-down", Message: fmt.Sprintf("容器「%s」里的 Docker 守护进程未运行", viaName), Detail: strings.TrimSpace(out.Stderr)}
+			}
+			if attempt == 0 && !legacy && shouldDowngradeFormat(raw) {
+				continue
+			}
+			_, msg := classifyRuntimeErr(raw)
+			return ProbeResult{OK: false, Reason: "error", Message: msg, Detail: strings.TrimSpace(out.Stderr)}
+		}
+	}
+	if lastMsg != "" {
+		return ProbeResult{OK: false, Reason: "no-binary", Message: fmt.Sprintf("容器「%s」里没有 docker / podman", viaName)}
+	}
+	return ProbeResult{OK: false, Reason: "no-binary", Message: fmt.Sprintf("容器「%s」里没有 docker / podman", viaName)}
+}
+
+func (m *Manager) topBinary(sessionID string) (string, error) {
+	if IsLocal(sessionID) {
+		bin := m.localBinary()
+		if bin == "" {
+			bin = LocalRuntime()
+		}
+		if bin == "" {
+			return "", errors.New("本机未找到 docker 或 podman")
+		}
+		m.setBinary(sessionID, bin)
+		return bin, nil
+	}
+	bin := m.BinaryFor(sessionID)
+	if bin != "" {
+		return bin, nil
+	}
+	res := m.List(sessionID, nil)
+	if !res.OK || res.List == nil {
+		if res.Message != "" {
+			return "", errors.New(res.Message)
+		}
+		return "", errors.New("容器运行时未就绪")
+	}
+	return res.List.Binary, nil
+}
+
 // List probes the container runtime and lists all containers.
 func (m *Manager) List(sessionID string, chain []string) ProbeResult {
 	if sessionID == "" {
@@ -351,28 +516,42 @@ func (m *Manager) List(sessionID string, chain []string) ProbeResult {
 			return ProbeResult{OK: false, Reason: "error", Message: err.Error()}
 		}
 	}
+	if len(chain) > 0 {
+		return m.listNested(sessionID, chain)
+	}
 	if IsLocal(sessionID) {
 		bin := m.localBinary()
 		if bin == "" {
 			return ProbeResult{OK: false, Reason: "no-binary", Message: "本机未找到 docker 或 podman"}
 		}
-		out, err := localCapture(bin, 15*time.Second, "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}")
+		out, err := localCapture(bin, 15*time.Second, listArgsFor(false)...)
+		downgraded := false
+		if err != nil && shouldDowngradeFormat(out.Stderr+" "+err.Error()) {
+			if out2, err2 := localCapture(bin, 15*time.Second, listArgsFor(true)...); err2 == nil {
+				out, err, downgraded = out2, nil, true
+			}
+		}
 		if err != nil {
 			reason, msg := classifyRuntimeErr(out.Stderr + " " + err.Error())
 			return ProbeResult{OK: false, Reason: reason, Message: msg, Detail: strings.TrimSpace(out.Stderr)}
 		}
-		containers, stopped := parseRows(out.Stdout, false)
-		rt := "docker"
-		if strings.Contains(strings.ToLower(bin), "podman") {
-			rt = "podman"
-		}
+		containers, stopped := parseRows(out.Stdout, downgraded)
 		m.setBinary(sessionID, bin)
-		return ProbeResult{OK: true, List: &ContainerList{Runtime: rt, Binary: bin, Containers: containers, StoppedCount: stopped}}
+		return ProbeResult{OK: true, List: &ContainerList{
+			Runtime: runtimeName(bin), Binary: bin, Containers: containers, StoppedCount: stopped,
+			FormatDowngraded: downgraded,
+		}}
 	}
 	if m.client(sessionID) == nil {
 		return ProbeResult{OK: false, Reason: "error", Message: "会话已断开"}
 	}
 	out, err := m.remoteCapture(sessionID, listShellScript(false), 15*time.Second)
+	downgraded := false
+	if err != nil && shouldDowngradeFormat(out.Stderr+" "+out.Stdout+" "+err.Error()) {
+		if out2, err2 := m.remoteCapture(sessionID, listShellScript(true), 15*time.Second); err2 == nil {
+			out, err, downgraded = out2, nil, true
+		}
+	}
 	if err != nil {
 		reason, msg := classifyRuntimeErr(out.Stderr + " " + out.Stdout + " " + err.Error())
 		return ProbeResult{OK: false, Reason: reason, Message: msg, Detail: strings.TrimSpace(out.Stderr)}
@@ -386,50 +565,47 @@ func (m *Manager) List(sessionID string, chain []string) ProbeResult {
 		m.setBinary(sessionID, "")
 		return ProbeResult{OK: false, Reason: "no-binary", Message: "目标上未找到 docker 或 podman"}
 	}
-	// Format downgrade for very old docker/podman templates.
 	rest := strings.Join(lines[1:], "\n")
-	if _, err := m.remoteCapture(sessionID, binary+" ps --format '{{.ID}}'", 10*time.Second); err != nil {
-		// keep the original listing; format issues are rare and legacy is attempted below
-	}
-	containers, stopped := parseRows(rest, false)
-	rt := "docker"
-	if strings.Contains(strings.ToLower(binary), "podman") {
-		rt = "podman"
-	}
+	containers, stopped := parseRows(rest, downgraded)
 	m.setBinary(sessionID, binary)
-	return ProbeResult{OK: true, List: &ContainerList{Runtime: rt, Binary: binary, Containers: containers, StoppedCount: stopped}}
+	return ProbeResult{OK: true, List: &ContainerList{
+		Runtime: runtimeName(binary), Binary: binary, Containers: containers, StoppedCount: stopped,
+		FormatDowngraded: downgraded, Truncated: out.Truncated,
+	}}
 }
 
 // prefixArgs builds the command prefix to run subcommand inside chain.
 func (m *Manager) prefixArgs(sessionID string, chain []string) ([]string, error) {
-	bin := m.BinaryFor(sessionID)
-	if bin == "" {
-		if sessionID != "local" {
-			// Probe once so the absolute binary path is known.
-			res := m.List(sessionID, nil)
-			if !res.OK || res.List == nil {
-				return nil, errors.New(res.Message)
-			}
-			bin = res.List.Binary
-		} else {
-			bin = LocalRuntime()
+	if len(chain) == 0 {
+		bin, err := m.topBinary(sessionID)
+		if err != nil {
+			return nil, err
 		}
+		return []string{bin}, nil
 	}
-	if bin == "" {
-		return nil, errors.New("未找到 docker 或 podman")
-	}
-	argv := []string{bin}
-	for i, c := range chain {
+	for _, c := range chain {
 		if _, err := assertTarget(c); err != nil {
 			return nil, err
 		}
-		inner := "docker"
-		if strings.Contains(strings.ToLower(bin), "podman") && i == len(chain)-1 {
-			inner = "podman"
-		}
-		argv = append(argv, "exec", "-i", c, inner)
 	}
-	return argv, nil
+	outer, err := m.topBinary(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	hops := []string{outer}
+	for i := 0; i < len(chain)-1; i++ {
+		rt, ok := m.getNested(sessionID, chain[:i+1])
+		if !ok {
+			return nil, errors.New("嵌套容器运行时未就绪，请先刷新上层容器列表")
+		}
+		hops = append(hops, rt.binary)
+	}
+	innermost, ok := m.getNested(sessionID, chain)
+	if !ok {
+		return nil, errors.New("嵌套容器运行时未就绪，请先刷新容器列表")
+	}
+	innerArgv := []string{innermost.binary}
+	return nestedArgv(chain, hops, innerArgv, false), nil
 }
 
 func shellJoin(argv []string) string {
@@ -537,14 +713,41 @@ func (m *Manager) InteractiveCommand(sessionID, name, shell string, chain []stri
 	if shell == "" {
 		shell = "sh"
 	}
-	prefix, err := m.prefixArgs(sessionID, chain)
-	if err != nil {
-		return nil, "", err
+	var argv []string
+	if len(chain) == 0 {
+		prefix, err := m.prefixArgs(sessionID, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		argv = append(prefix, "exec", "-it", name, shell)
+	} else {
+		for _, c := range chain {
+			if _, err := assertTarget(c); err != nil {
+				return nil, "", err
+			}
+		}
+		outer, err := m.topBinary(sessionID)
+		if err != nil {
+			return nil, "", err
+		}
+		hops := []string{outer}
+		for i := 0; i < len(chain)-1; i++ {
+			rt, ok := m.getNested(sessionID, chain[:i+1])
+			if !ok {
+				return nil, "", errors.New("嵌套容器运行时未就绪，请先刷新上层容器列表")
+			}
+			hops = append(hops, rt.binary)
+		}
+		innermost, ok := m.getNested(sessionID, chain)
+		if !ok {
+			return nil, "", errors.New("嵌套容器运行时未就绪，请先刷新容器列表")
+		}
+		inner := []string{innermost.binary, "exec", "-it", name, shell}
+		argv = nestedArgv(chain, hops, inner, true)
 	}
-	argv := append(prefix, "exec", "-it", name, shell)
-	remote := shellJoin(argv)
+	remote := ""
 	if !IsLocal(sessionID) {
-		remote = "/bin/sh -c " + shQuote(remote)
+		remote = shellJoin(argv)
 	}
 	return argv, remote, nil
 }
@@ -566,6 +769,27 @@ func (m *Manager) ShellCandidates(sessionID, name string, chain []string) []stri
 		}
 	}
 	return ok
+}
+
+func classifyShellProbe(raw string) (reason, message string) {
+	lower := strings.ToLower(raw)
+	has := func(pat string) bool { return strings.Contains(lower, pat) }
+	switch {
+	case has("executable file not found") || has("not found in $path"):
+		return "no-shell", "容器内没有可用的 shell（可能是 distroless / scratch 镜像）"
+	case has("is not running"), has("no such container"), has("container state improper"), has("no such object"):
+		return "container-gone", "容器已不在运行，请刷新列表"
+	case has("permission denied"), has("oci runtime exec failed"), has("operation not permitted"):
+		return "exec-denied", "进入容器被拒绝（seccomp / AppArmor / 容器用户权限限制）"
+	}
+	msg := strings.TrimSpace(raw)
+	if i := strings.IndexByte(msg, '\n'); i >= 0 {
+		msg = strings.TrimSpace(msg[:i])
+	}
+	if msg == "" {
+		msg = "容器探测失败"
+	}
+	return "error", msg
 }
 
 func (m *Manager) LogsCommand(sessionID, name string, chain []string) ([]string, string, error) {
@@ -650,7 +874,8 @@ func (m *Manager) Images(sessionID string) map[string]any {
 	}
 	bin := strings.TrimSpace(strings.TrimPrefix(lines[0], Marker))
 	if bin == "" || bin == "none" {
-		return map[string]any{"ok": false, "message": "目标上未找到 docker 或 podman"}
+		// Parity with Electron: no runtime is a harmless empty image list.
+		return map[string]any{"ok": true, "images": []ContainerImage{}}
 	}
 	rest := strings.Join(lines[1:], "\n")
 	return m.imagesResult(sessionID, bin, rest, false)
@@ -757,26 +982,55 @@ func (m *Manager) ImageRemove(sessionID string, ids []string, force bool) map[st
 	return m.simpleImageOp(sessionID, args, 120*time.Second)
 }
 
+func (m *Manager) pruneImageOp(sessionID string, args []string, timeout time.Duration) map[string]any {
+	prefix, err := m.prefixArgs(sessionID, nil)
+	if err != nil {
+		return map[string]any{"ok": false, "message": err.Error()}
+	}
+	argv := append(prefix, args...)
+	out, err := m.runArgv(sessionID, argv, false, timeout)
+	if err != nil {
+		msg := strings.TrimSpace(out.Stderr)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return map[string]any{"ok": false, "message": msg}
+	}
+	tail := ""
+	for _, line := range splitLines(out.Stdout) {
+		if t := strings.TrimSpace(line); t != "" {
+			tail = t
+		}
+	}
+	return map[string]any{"ok": true, "message": tail}
+}
+
 func (m *Manager) ImagePrune(sessionID string, all bool) map[string]any {
 	args := []string{"image", "prune", "-f"}
 	if all {
 		args = append(args, "-a")
 	}
-	return m.simpleImageOp(sessionID, args, 120*time.Second)
+	return m.pruneImageOp(sessionID, args, 5*time.Minute)
 }
 
 func (m *Manager) BuilderPrune(sessionID string) map[string]any {
-	return m.simpleImageOp(sessionID, []string{"builder", "prune", "-a", "-f"}, 120*time.Second)
+	return m.pruneImageOp(sessionID, []string{"builder", "prune", "-a", "-f"}, 5*time.Minute)
 }
 
 func (m *Manager) ExportImage(sessionID, ref string) map[string]any {
+	if IsLocal(sessionID) {
+		return map[string]any{"ok": false, "message": "本机导出请走另存路径"}
+	}
 	safe, err := assertImageRef(ref)
 	if err != nil {
 		return map[string]any{"ok": false, "message": err.Error()}
 	}
-	tmpPath := fmt.Sprintf("/tmp/dox-image-%d.tar", time.Now().UnixNano())
+	tmpPath := fmt.Sprintf("/tmp/dox-img-%d.tar", time.Now().UnixNano())
 	res := m.simpleImageOp(sessionID, []string{"save", "-o", tmpPath, safe}, 10*time.Minute)
 	if ok, _ := res["ok"].(bool); !ok {
+		if client := m.client(sessionID); client != nil {
+			_, _ = sshsvc.RunCapture(client, "rm -f -- "+shQuote(tmpPath), 10*time.Second, 1<<20)
+		}
 		return res
 	}
 	res["tmpPath"] = tmpPath
@@ -807,6 +1061,12 @@ func (m *Manager) ImagePull(sessionID, ref string) map[string]any {
 	safe, err := assertImageRef(ref)
 	if err != nil {
 		return map[string]any{"ok": false, "message": err.Error()}
+	}
+	m.mu.Lock()
+	busy := m.pulls[sessionID] != nil
+	m.mu.Unlock()
+	if busy {
+		return map[string]any{"ok": false, "message": "已有一个拉取任务在进行"}
 	}
 	prefix, err := m.prefixArgs(sessionID, nil)
 	if err != nil {
@@ -840,7 +1100,7 @@ func (m *Manager) ImagePull(sessionID, ref string) map[string]any {
 		wasCanceled := m.isPullCanceled(sessionID)
 		m.clearPull(sessionID, cancel)
 		if wasCanceled {
-			return map[string]any{"ok": true, "canceled": true}
+			return map[string]any{"ok": false, "canceled": true, "message": "已取消"}
 		}
 		if waitErr != nil {
 			return map[string]any{"ok": false, "message": waitErr.Error()}
@@ -876,7 +1136,7 @@ func (m *Manager) ImagePull(sessionID, ref string) map[string]any {
 	wasCanceled := m.isPullCanceled(sessionID)
 	m.clearPull(sessionID, cancel)
 	if wasCanceled {
-		return map[string]any{"ok": true, "canceled": true}
+		return map[string]any{"ok": false, "canceled": true, "message": "已取消"}
 	}
 	if waitErr != nil {
 		return map[string]any{"ok": false, "message": waitErr.Error()}
@@ -954,13 +1214,57 @@ func (m *Manager) ImagePullCancel(sessionID string) {
 	}
 }
 
-// InteractiveArgv returns the argv for exec into container (with -it).
-func (m *Manager) ContainerShell(sessionID, name string, chain []string) (string, error) {
-	cands := m.ShellCandidates(sessionID, name, chain)
-	if len(cands) == 0 {
-		return "", errors.New("容器里没有可用的 shell")
+// ClearSession drops cached shell results for a parent target (called when the
+// SSH connection closes: containers may be recreated with another image/shell).
+func (m *Manager) ClearSession(sessionID string) {
+	prefix := sessionID + "\x00"
+	m.mu.Lock()
+	for k := range m.shellCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.shellCache, k)
+		}
 	}
-	return cands[0], nil
+	m.mu.Unlock()
+}
+
+// ContainerShell probes shell candidates once, caches the winner, and
+// distinguishes stopped/denied containers from distroless images.
+func (m *Manager) ContainerShell(sessionID, name string, chain []string) (string, error) {
+	name, err := assertTarget(name)
+	if err != nil {
+		return "", err
+	}
+	key := sessionID + "\x00" + strings.Join(append(append([]string(nil), chain...), name), "\x00")
+	m.mu.Lock()
+	if sh, ok := m.shellCache[key]; ok {
+		m.mu.Unlock()
+		return sh, nil
+	}
+	m.mu.Unlock()
+	prefix, err := m.prefixArgs(sessionID, chain)
+	if err != nil {
+		return "", err
+	}
+	for _, sh := range []string{"bash", "sh"} {
+		argv := append(append([]string(nil), prefix...), "exec", name, sh, "-c", "exit 0")
+		out, err := m.runArgv(sessionID, argv, false, 8*time.Second)
+		if err == nil {
+			m.mu.Lock()
+			m.shellCache[key] = sh
+			m.mu.Unlock()
+			return sh, nil
+		}
+		raw := out.Stderr + "\n" + out.Stdout
+		if raw == "\n" {
+			raw = err.Error()
+		}
+		reason, msg := classifyShellProbe(raw)
+		if reason == "no-shell" {
+			continue
+		}
+		return "", errors.New(msg)
+	}
+	return "", errors.New("容器内没有可用的 shell（可能是 distroless / scratch 镜像），这一期只支持终端")
 }
 
 // RunCaptureExec is a helper for generic commands inside a container via runtime exec (no shell required).

@@ -219,6 +219,29 @@ func TestDetectAndPTYLifecycle(t *testing.T) {
 	m.Resize(id, 80, 24)
 }
 
+func TestResetKeepsManagerUsable(t *testing.T) {
+	m := NewManager(nil)
+	defer m.CloseAll()
+	argv := []string{"sh", "-c", "sleep 30"}
+	if runtime.GOOS == "windows" {
+		argv = []string{"cmd.exe", "/c", "ping -n 30 127.0.0.1 > nul"}
+	}
+	id, err := m.StartCommand(argv, 80, 24)
+	if err != nil {
+		t.Skipf("cannot start test pty: %v", err)
+	}
+	m.Reset()
+	if ids := m.ActiveSessions(); len(ids) != 0 {
+		t.Fatalf("sessions after Reset = %v", ids)
+	}
+	id2, err := m.StartCommand(argv, 80, 24)
+	if err != nil {
+		t.Fatalf("StartCommand after Reset failed: %v", err)
+	}
+	m.Close(id2)
+	_ = id
+}
+
 func TestConnectUnknownShellFallsBackOrErrors(t *testing.T) {
 	m := NewManager(nil)
 	defer m.CloseAll()

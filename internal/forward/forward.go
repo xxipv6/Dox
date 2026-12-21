@@ -45,7 +45,10 @@ type Input struct {
 type Options struct {
 	GetClient func(sessionID string) *ssh.Client
 	Emit      func([]Rule)
-	// ContainerHandler handles rules with Container != "" when set.
+	// Tunnel enables container forwarding through the container agent's
+	// tunnel_* protocol (when set, takes precedence over the legacy hooks).
+	Tunnel TunnelBackend
+	// StartContainer handles rules with Container != "" when set.
 	StartContainer func(rule *Rule) error
 	StopContainer  func(rule *Rule) error
 }
@@ -61,14 +64,19 @@ type internalRule struct {
 }
 
 type Manager struct {
-	opts  Options
-	mu    sync.Mutex
-	rules map[string]*internalRule
-	order []string
+	opts    Options
+	tunnels *containerTunnels
+	mu      sync.Mutex
+	rules   map[string]*internalRule
+	order   []string
 }
 
 func NewManager(opts Options) *Manager {
-	return &Manager{opts: opts, rules: map[string]*internalRule{}}
+	m := &Manager{opts: opts, rules: map[string]*internalRule{}}
+	if opts.Tunnel != nil {
+		m.tunnels = newContainerTunnels(opts.Tunnel)
+	}
+	return m
 }
 
 func (r *internalRule) public() Rule {
@@ -107,7 +115,29 @@ func (m *Manager) setStatus(r *internalRule, status, errMsg string) {
 	r.mu.Unlock()
 }
 
+func validContainerTarget(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for i, c := range name {
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+		if !ok {
+			return false
+		}
+		if i == 0 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *Manager) Add(in Input) (Rule, error) {
+	if in.Container != "" && !validContainerTarget(in.Container) {
+		return Rule{}, fmt.Errorf("容器名不合法：%q", in.Container)
+	}
+	if in.OriginContainer != "" && !validContainerTarget(in.OriginContainer) {
+		return Rule{}, fmt.Errorf("容器名不合法：%q", in.OriginContainer)
+	}
 	if in.Container != "" && in.Type == "socks" {
 		return Rule{}, errors.New("容器转发不支持 SOCKS5")
 	}
@@ -129,6 +159,8 @@ func (m *Manager) Add(in Input) (Rule, error) {
 		if client == nil {
 			return Rule{}, errors.New("会话不存在或已断开")
 		}
+	} else if m.tunnels == nil && m.opts.StartContainer == nil {
+		return Rule{}, errors.New("容器转发依赖容器通道，暂不可用")
 	}
 	listenHost := in.ListenHost
 	if listenHost == "" {
@@ -153,7 +185,9 @@ func (m *Manager) Add(in Input) (Rule, error) {
 
 	var err error
 	if r.Container != "" {
-		if m.opts.StartContainer == nil {
+		if m.tunnels != nil {
+			err = m.tunnels.start(r.Rule)
+		} else if m.opts.StartContainer == nil {
 			err = errors.New("容器转发依赖容器通道，暂不可用")
 		} else {
 			err = m.opts.StartContainer(&r.Rule)
@@ -279,7 +313,9 @@ func (m *Manager) RestartBySession(sessionID string) {
 	for _, r := range pending {
 		var err error
 		if r.Container != "" {
-			if m.opts.StartContainer == nil {
+			if m.tunnels != nil {
+				err = m.tunnels.start(r.Rule)
+			} else if m.opts.StartContainer == nil {
 				err = errors.New("容器转发依赖容器通道，暂不可用")
 			} else {
 				err = m.opts.StartContainer(&r.Rule)
@@ -314,7 +350,9 @@ func (m *Manager) Close() {
 
 func (m *Manager) stop(r *internalRule) {
 	if r.Container != "" {
-		if m.opts.StopContainer != nil {
+		if m.tunnels != nil {
+			m.tunnels.stop(r.Rule)
+		} else if m.opts.StopContainer != nil {
 			_ = m.opts.StopContainer(&r.Rule)
 		}
 		return

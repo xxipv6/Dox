@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xxipv6/Dox/internal/container"
@@ -25,6 +28,8 @@ var agentCallAllow = map[string]bool{
 	"fs_write_commit": true, "fs_write_abort": true, "fs_list": true, "fs_stat": true,
 	"fs_read": true, "fs_write": true, "fs_mkdir": true, "fs_rename": true,
 	"fs_delete": true, "fs_archive": true,
+	"fs_archive_start": true, "fs_archive_ack": true, "fs_archive_cancel": true,
+	"fs_extract_begin": true, "fs_extract_chunk": true, "fs_extract_commit": true, "fs_extract_abort": true,
 }
 
 func (b *DoxBridge) agentContainerCall(method, sessionID, containerName string, params map[string]any, _ bool) (json.RawMessage, error) {
@@ -419,33 +424,352 @@ func (b *DoxBridge) agentCall(args []json.RawMessage) (string, error) {
 	return string(raw), nil
 }
 
-var agentSemverRe = regexp.MustCompile(`^v?(\d+)\.(\d+)`)
+var agentSemverRe = regexp.MustCompile(`^v?(\d+)\.(\d+)(?:\.(\d+))?`)
 
 func agentVersionAtLeast(version, min string) bool {
-	parse := func(v string) (int, int, bool) {
-		m := agentSemverRe.FindStringSubmatch(v)
+	parse := func(v string) ([3]int, bool) {
+		m := agentSemverRe.FindStringSubmatch(strings.TrimSpace(v))
 		if m == nil {
-			return 0, 0, false
+			return [3]int{}, false
 		}
-		var major, minor int
-		_, _ = fmt.Sscanf(m[1], "%d", &major)
-		_, _ = fmt.Sscanf(m[2], "%d", &minor)
-		return major, minor, true
+		var out [3]int
+		for i := 0; i < 3; i++ {
+			if i+1 < len(m) && m[i+1] != "" {
+				_, _ = fmt.Sscanf(m[i+1], "%d", &out[i])
+			}
+		}
+		return out, true
 	}
-	ma, mi, ok := parse(version)
+	a, ok := parse(version)
 	if !ok {
 		return false
 	}
-	na, ni, _ := parse(min)
-	if ma != na {
-		return ma > na
+	bmin, ok := parse(min)
+	if !ok {
+		return false
 	}
-	return mi >= ni
+	for i := 0; i < 3; i++ {
+		if a[i] != bmin[i] {
+			return a[i] > bmin[i]
+		}
+	}
+	return true
 }
 
 func (b *DoxBridge) agentCapable(sessionID, containerName string) bool {
+	return b.agentCapableAt(sessionID, containerName, "0.4.0")
+}
+
+func (b *DoxBridge) agentCapableAt(sessionID, containerName, min string) bool {
 	st := b.ag.Status(sessionID, containerName, false)
-	return st.Installed && st.Version != "" && agentVersionAtLeast(st.Version, "0.4.0")
+	return st.Installed && st.Version != "" && agentVersionAtLeast(st.Version, min)
+}
+
+const (
+	agentChunkSize    = 1024 * 1024
+	agentChunkWindow  = 6
+	agentStreamMinVer = "0.9.6"
+)
+
+type agentChunkJob struct {
+	offset int64
+	length int
+}
+
+func (b *DoxBridge) containerAgentUpload(sessionID, containerName, localPath, containerPath string, progress func(int64), isCanceled func() bool) error {
+	call := func(method string, params map[string]any) (json.RawMessage, error) {
+		return b.ag.Call(sessionID, containerName, method, params)
+	}
+	fh, err := os.Open(localPath)
+	if err != nil {
+		return err
+	}
+	defer fh.Close()
+	st, err := fh.Stat()
+	if err != nil {
+		return err
+	}
+	localSize := st.Size()
+	begin := func() (string, int64, error) {
+		raw, err := call("fs_write_begin", map[string]any{"path": containerPath})
+		if err != nil {
+			return "", 0, err
+		}
+		var res struct {
+			Tmp          string `json:"tmp"`
+			ExistingSize int64  `json:"existing_size"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return "", 0, err
+		}
+		return res.Tmp, res.ExistingSize, nil
+	}
+	tmp, offset, err := begin()
+	if err != nil {
+		return err
+	}
+	if offset > localSize {
+		_, _ = call("fs_write_abort", map[string]any{"tmp": tmp})
+		tmp, offset, err = begin()
+		if err != nil {
+			return err
+		}
+		offset = 0
+	}
+	if offset > 0 {
+		progress(offset)
+	}
+	var mu sync.Mutex
+	var firstErr error
+	var confirmed int64
+	fail := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
+	jobs := make(chan agentChunkJob)
+	var wg sync.WaitGroup
+	for w := 0; w < agentChunkWindow; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, agentChunkSize)
+			for job := range jobs {
+				mu.Lock()
+				failed := firstErr != nil
+				mu.Unlock()
+				if failed || isCanceled() {
+					continue
+				}
+				n, rerr := fh.ReadAt(buf[:job.length], job.offset)
+				if rerr != nil && !errors.Is(rerr, io.EOF) {
+					fail(rerr)
+					continue
+				}
+				if n == 0 {
+					continue
+				}
+				if _, err := call("fs_write_chunk", map[string]any{
+					"tmp": tmp, "offset": job.offset, "data": encodeBase64(buf[:n]),
+				}); err != nil {
+					fail(err)
+					continue
+				}
+				mu.Lock()
+				confirmed += int64(n)
+				progress(offset + confirmed)
+				mu.Unlock()
+			}
+		}()
+	}
+	for pos := offset; pos < localSize; pos += agentChunkSize {
+		if isCanceled() {
+			break
+		}
+		mu.Lock()
+		failed := firstErr != nil
+		mu.Unlock()
+		if failed {
+			break
+		}
+		length := int(localSize - pos)
+		if length > agentChunkSize {
+			length = agentChunkSize
+		}
+		jobs <- agentChunkJob{offset: pos, length: length}
+	}
+	close(jobs)
+	wg.Wait()
+	if isCanceled() || (isCanceled() && firstErr != nil) {
+		_, _ = call("fs_write_abort", map[string]any{"tmp": tmp})
+		return errors.New("__transfer_canceled__")
+	}
+	if firstErr != nil {
+		// Failure keeps the deterministic tmp so the next attempt resumes.
+		return firstErr
+	}
+	if _, err := call("fs_write_commit", map[string]any{"tmp": tmp, "path": containerPath}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// containerAgentDownload returns (true, err) when the agent ≥0.9.6 chunk
+// channel handled the download; false means caller should use docker cp relay.
+func (b *DoxBridge) containerAgentDownload(sessionID, containerName, remotePath, localPath string, progress func(int64), isCanceled func() bool) (bool, error) {
+	call := func(method string, params map[string]any) (json.RawMessage, error) {
+		return b.ag.Call(sessionID, containerName, method, params)
+	}
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		return true, err
+	}
+	// Ask the agent for the size up front: small files avoid several
+	// out-of-range chunk probes, and a stale local partial longer than the
+	// remote file can be restarted from byte 0 instead of keeping a corrupt
+	// prefix.
+	var remoteSize int64 = -1
+	if raw, serr := call("fs_stat", map[string]any{"path": remotePath}); serr == nil {
+		var st struct {
+			IsDir bool  `json:"is_dir"`
+			Size  int64 `json:"size"`
+		}
+		if json.Unmarshal(raw, &st) == nil {
+			if st.IsDir {
+				return true, fmt.Errorf("目标是目录：%s", remotePath)
+			}
+			remoteSize = st.Size
+		}
+	}
+	localTmp := localPath + ".dox-part"
+	var offset int64
+	if st, err := os.Stat(localTmp); err == nil && st.Mode().IsRegular() {
+		offset = st.Size()
+	}
+	localFile, err := os.OpenFile(localTmp, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return true, err
+	}
+	if remoteSize >= 0 && offset > remoteSize {
+		offset = 0
+		if err := localFile.Truncate(0); err != nil {
+			_ = localFile.Close()
+			return true, err
+		}
+	} else if offset > 0 {
+		progress(offset)
+	}
+	var mu sync.Mutex
+	var firstErr error
+	var canceled bool
+	var eofSeen bool
+	readPos := offset
+	var confirmed int64
+	maxWritten := offset
+	fail := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
+	var wg sync.WaitGroup
+	for w := 0; w < agentChunkWindow; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if isCanceled() {
+					mu.Lock()
+					canceled = true
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				if firstErr != nil || eofSeen || (remoteSize >= 0 && readPos >= remoteSize) {
+					mu.Unlock()
+					return
+				}
+				pos := readPos
+				readPos += agentChunkSize
+				mu.Unlock()
+				raw, err := call("fs_read_chunk", map[string]any{"path": remotePath, "offset": pos, "length": agentChunkSize})
+				if err != nil {
+					if isCanceled() {
+						mu.Lock()
+						canceled = true
+						mu.Unlock()
+						return
+					}
+					fail(err)
+					return
+				}
+				if isCanceled() {
+					mu.Lock()
+					canceled = true
+					mu.Unlock()
+					return
+				}
+				var res struct {
+					Data string `json:"data"`
+					EOF  bool   `json:"eof"`
+					Size int64  `json:"size"`
+				}
+				if err := json.Unmarshal(raw, &res); err != nil {
+					fail(err)
+					return
+				}
+				data, derr := decodeBase64Tolerant(res.Data)
+				if derr != nil {
+					fail(derr)
+					return
+				}
+				mu.Lock()
+				if res.Size >= 0 {
+					remoteSize = res.Size
+				}
+				mu.Unlock()
+				if len(data) > 0 {
+					if _, werr := localFile.WriteAt(data, pos); werr != nil {
+						fail(werr)
+						return
+					}
+					mu.Lock()
+					confirmed += int64(len(data))
+					if pos+int64(len(data)) > maxWritten {
+						maxWritten = pos + int64(len(data))
+					}
+					progress(offset + confirmed)
+					mu.Unlock()
+				}
+				if res.EOF || len(data) == 0 {
+					mu.Lock()
+					eofSeen = true
+					mu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	finishErr := func() error {
+		if canceled || isCanceled() {
+			return errors.New("__transfer_canceled__")
+		}
+		if firstErr != nil {
+			return firstErr
+		}
+		mu.Lock()
+		rsize, written := remoteSize, maxWritten
+		mu.Unlock()
+		if rsize >= 0 && written > rsize {
+			if err := localFile.Truncate(rsize); err != nil {
+				return err
+			}
+			written = rsize
+		}
+		if rsize >= 0 && written < rsize {
+			return fmt.Errorf("下载不完整：已写入 %d/%d 字节", written, rsize)
+		}
+		return nil
+	}()
+	closeErr := localFile.Close()
+	if finishErr == nil {
+		finishErr = closeErr
+	}
+	if finishErr != nil {
+		if isCanceled() || canceled {
+			_ = os.Remove(localTmp)
+			return true, finishErr
+		}
+		// Non-cancel failures keep the partial .dox-part for the next attempt.
+		return true, finishErr
+	}
+	if err := os.Rename(localTmp, localPath); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 type procInfoOut struct {
@@ -577,16 +901,35 @@ func (b *DoxBridge) runtimeBin(sessionID string) (string, error) {
 }
 
 func (b *DoxBridge) runtimeCp(sessionID, src, dst string) error {
+	return b.runtimeCpCancel(sessionID, src, dst, nil)
+}
+
+func (b *DoxBridge) runtimeCpCancel(sessionID, src, dst string, setCancel func(func())) error {
 	bin, err := b.runtimeBin(sessionID)
 	if err != nil {
 		return err
 	}
+	var canceled atomic.Bool
 	if container.IsLocal(sessionID) {
-		cmd := exec.Command(bin, "cp", src, dst)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "cp", src, dst)
 		procutil.HideWindow(cmd)
 		var stderr strings.Builder
 		cmd.Stderr = &stderr
+		if setCancel != nil {
+			setCancel(func() {
+				canceled.Store(true)
+				cancel()
+			})
+		}
 		if err := cmd.Run(); err != nil {
+			if canceled.Load() {
+				return errors.New("__transfer_canceled__")
+			}
+			if ctx.Err() == context.DeadlineExceeded {
+				return errors.New("容器复制超时")
+			}
 			msg := strings.TrimSpace(stderr.String())
 			if msg == "" {
 				msg = err.Error()
@@ -599,16 +942,53 @@ func (b *DoxBridge) runtimeCp(sessionID, src, dst string) error {
 	if client == nil {
 		return errors.New("会话已断开")
 	}
-	cmdline := "/bin/sh -c " + shQuote(bin+" cp "+src+" "+dst)
-	res, err := sshsvc.RunCapture(client, cmdline, 10*time.Minute, 1<<20)
+	// Quote each argv for the remote login shell; never splice raw paths into
+	// an inner `sh -c` script (spaces, $, backticks, ; would execute).
+	cmdline := shQuote(bin) + " cp -- " + shQuote(src) + " " + shQuote(dst)
+	sess, err := client.NewSession()
 	if err != nil {
-		msg := strings.TrimSpace(res.Stderr)
+		return err
+	}
+	var stderr strings.Builder
+	sess.Stderr = &stderr
+	if setCancel != nil {
+		setCancel(func() {
+			canceled.Store(true)
+			_ = sess.Close()
+		})
+	}
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(10*time.Minute, func() {
+		timedOut.Store(true)
+		_ = sess.Close()
+	})
+	err = sess.Run(cmdline)
+	timer.Stop()
+	_ = sess.Close()
+	if err != nil {
+		if canceled.Load() {
+			return errors.New("__transfer_canceled__")
+		}
+		if timedOut.Load() {
+			return errors.New("容器复制超时")
+		}
+		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = err.Error()
 		}
 		return fmt.Errorf("容器复制失败：%s", msg)
 	}
 	return nil
+}
+
+func (b *DoxBridge) containerHasTar(sessionID, bin, containerName string) bool {
+	client := b.ssh.Client(sessionID)
+	if client == nil {
+		return false
+	}
+	cmd := shQuote(bin) + " exec " + shQuote(containerName) + " sh -c " + shQuote("command -v tar")
+	_, err := sshsvc.RunCapture(client, cmd, 5*time.Second, 1<<20)
+	return err == nil
 }
 
 func (b *DoxBridge) ensureContainerDir(sessionID, containerName, dir string) error {
@@ -635,6 +1015,9 @@ func (b *DoxBridge) containerStat(sessionID, containerName, p string) (bool, int
 }
 
 func (b *DoxBridge) enqueueContainerUpload(sessionID, containerName, localPath, remoteDir string) ([]transfer.Task, error) {
+	if !container.ValidTarget(containerName) {
+		return nil, fmt.Errorf("容器名不合法：%q", containerName)
+	}
 	st, err := os.Stat(localPath)
 	if err != nil {
 		return nil, err
@@ -648,15 +1031,64 @@ func (b *DoxBridge) enqueueContainerUpload(sessionID, containerName, localPath, 
 	}
 	if st.IsDir() {
 		rootName := filepath.Base(localPath)
+		if b.agentCapableAt(sessionID, containerName, archiveStreamMinVer) {
+			gen := b.tr.Generation()
+			var entries []archiveLocalEntry
+			var fileCount int
+			var total int64
+			err := collectArchiveEntries(localPath, rootName, func() bool { return b.tr.IsStale(gen) }, &entries, &fileCount, &total)
+			if err != nil && !errors.Is(err, filepath.SkipAll) {
+				return nil, err
+			}
+			if b.tr.IsStale(gen) {
+				return []transfer.Task{}, nil
+			}
+			display := fmt.Sprintf("%s/（%d 个文件，agent 整流）", rootName, fileCount)
+			remoteTarget := path.Join(remoteDir, rootName)
+			entCopy := entries
+			totalCopy := total
+			task := b.tr.EnqueueCustom(sessionID, containerName, transfer.DirUpload, localPath, remoteTarget, display, totalCopy,
+				func(progress func(int64), setCancel func(func()), isCanceled func() bool) error {
+					if err := b.ensureContainerDir(sessionID, containerName, remoteDir); err != nil {
+						return fmt.Errorf("创建容器目录失败: %w", err)
+					}
+					return b.containerArchiveUpload(sessionID, containerName, entCopy, totalCopy, remoteDir, progress, setCancel, isCanceled)
+				})
+			return []transfer.Task{task}, nil
+		}
+		if err := b.ensureContainerDir(sessionID, containerName, path.Join(remoteDir, rootName)); err != nil {
+			return nil, fmt.Errorf("创建容器目录失败: %w", err)
+		}
+		gen := b.tr.Generation()
 		err = filepath.WalkDir(localPath, func(p string, d os.DirEntry, werr error) error {
 			if werr != nil {
 				return werr
 			}
-			if d.Type()&os.ModeSymlink != 0 || d.IsDir() || !d.Type().IsRegular() {
+			if b.tr.IsStale(gen) {
+				return filepath.SkipAll
+			}
+			if d.Type()&os.ModeSymlink != 0 {
 				return nil
 			}
 			rel, _ := filepath.Rel(localPath, p)
 			relPosix := filepath.ToSlash(rel)
+			if d.IsDir() {
+				if p == localPath {
+					return nil
+				}
+				// Explicitly create directories so empty subdirectories survive
+				// (only files are enumerated as tasks in this relay path).
+				if err := b.ensureContainerDir(sessionID, containerName, path.Join(remoteDir, rootName, relPosix)); err != nil {
+					return err
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			if b.tr.IsStale(gen) {
+				return filepath.SkipAll
+			}
 			info, ierr := d.Info()
 			if ierr != nil {
 				return nil
@@ -666,7 +1098,7 @@ func (b *DoxBridge) enqueueContainerUpload(sessionID, containerName, localPath, 
 			created = append(created, t)
 			return nil
 		})
-		if err != nil {
+		if err != nil && !errors.Is(err, filepath.SkipAll) {
 			return created, err
 		}
 	}
@@ -679,17 +1111,30 @@ func (b *DoxBridge) addContainerUpTask(sessionID, containerName, localPath, cont
 			if err := b.ensureContainerDir(sessionID, containerName, path.Dir(containerPath)); err != nil {
 				return fmt.Errorf("创建容器目录失败: %w", err)
 			}
-			stage := ""
+			direct := false
+			if b.agentCapableAt(sessionID, containerName, agentStreamMinVer) {
+				direct = true
+				if err := b.containerAgentUpload(sessionID, containerName, localPath, containerPath, progress, isCanceled); err != nil {
+					return err
+				}
+			}
 			hostSrc := localPath
-			if !container.IsLocal(sessionID) {
+			if !direct && !container.IsLocal(sessionID) {
 				sc, err := b.ssh.SFTP(sessionID)
 				if err != nil {
 					return err
 				}
-				stage = fmt.Sprintf("/tmp/.dox-stage-%s", strings.ReplaceAll(uuidString(), "-", "")[:8])
+				stage := fmt.Sprintf("/tmp/.dox-stage-%s", strings.ReplaceAll(uuidString(), "-", "")[:8])
 				if err := sc.MkdirAll(stage); err != nil {
 					return err
 				}
+				defer func() {
+					if client := b.ssh.Client(sessionID); client != nil {
+						_, _ = sshsvc.RunCapture(client, shellRun("rm -rf -- "+shQuote(stage)), 30*time.Second, 1<<20)
+					} else if sc2, err := b.ssh.SFTP(sessionID); err == nil {
+						_ = removeRecursiveSFTP(sc2, stage)
+					}
+				}()
 				stagePath := path.Join(stage, path.Base(containerPath))
 				in, err := os.Open(localPath)
 				if err != nil {
@@ -697,24 +1142,22 @@ func (b *DoxBridge) addContainerUpTask(sessionID, containerName, localPath, cont
 				}
 				out, err := sc.OpenFile(stagePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 				if err != nil {
-					in.Close()
+					_ = in.Close()
 					return err
 				}
 				buf := make([]byte, 256*1024)
 				var written int64
 				for {
 					if isCanceled() {
-						in.Close()
-						out.Close()
-						_ = sc.RemoveDirectory(stage)
+						_ = in.Close()
+						_ = out.Close()
 						return errors.New("__transfer_canceled__")
 					}
 					n, rerr := in.Read(buf)
 					if n > 0 {
 						if _, werr := out.Write(buf[:n]); werr != nil {
-							in.Close()
-							out.Close()
-							_ = sc.RemoveDirectory(stage)
+							_ = in.Close()
+							_ = out.Close()
 							return werr
 						}
 						written += int64(n)
@@ -724,26 +1167,21 @@ func (b *DoxBridge) addContainerUpTask(sessionID, containerName, localPath, cont
 						break
 					}
 					if rerr != nil {
-						in.Close()
-						out.Close()
-						_ = sc.RemoveDirectory(stage)
+						_ = in.Close()
+						_ = out.Close()
 						return rerr
 					}
 				}
-				in.Close()
+				_ = in.Close()
 				if err := out.Close(); err != nil {
-					_ = sc.RemoveDirectory(stage)
 					return err
 				}
 				hostSrc = stagePath
-				defer func() {
-					if client := b.ssh.Client(sessionID); client != nil {
-						_, _ = sshsvc.RunCapture(client, shellRun("rm -rf -- "+shQuote(stage)), 30*time.Second, 1<<20)
-					}
-				}()
 			}
-			if err := b.runtimeCp(sessionID, hostSrc, containerName+":"+containerPath); err != nil {
-				return err
+			if !direct {
+				if err := b.runtimeCpCancel(sessionID, hostSrc, containerName+":"+containerPath, setCancel); err != nil {
+					return err
+				}
 			}
 			isDir, landedSize, err := b.containerStat(sessionID, containerName, containerPath)
 			if err != nil {
@@ -761,6 +1199,9 @@ func (b *DoxBridge) addContainerUpTask(sessionID, containerName, localPath, cont
 }
 
 func (b *DoxBridge) enqueueContainerDownload(sessionID, containerName, remotePath, localPath string) (*transfer.Task, error) {
+	if !container.ValidTarget(containerName) {
+		return nil, fmt.Errorf("容器名不合法：%q", containerName)
+	}
 	isDir, size, err := b.containerStat(sessionID, containerName, remotePath)
 	if err != nil {
 		return nil, err
@@ -774,6 +1215,14 @@ func (b *DoxBridge) enqueueContainerDownload(sessionID, containerName, remotePat
 func (b *DoxBridge) enqueueContainerDownloadFile(sessionID, containerName, remotePath, localPath string, size int64) *transfer.Task {
 	t := b.tr.EnqueueCustom(sessionID, containerName, transfer.DirDownload, localPath, remotePath, "", size,
 		func(progress func(int64), setCancel func(func()), isCanceled func() bool) error {
+			if isCanceled() {
+				return errors.New("__transfer_canceled__")
+			}
+			if b.agentCapableAt(sessionID, containerName, agentStreamMinVer) {
+				if used, err := b.containerAgentDownload(sessionID, containerName, remotePath, localPath, progress, isCanceled); used {
+					return err
+				}
+			}
 			stage := filepath.Join(os.TempDir(), ".dox-stage-"+strings.ReplaceAll(uuidString(), "-", "")[:8])
 			if err := os.MkdirAll(stage, 0o755); err != nil {
 				return err
@@ -781,37 +1230,68 @@ func (b *DoxBridge) enqueueContainerDownloadFile(sessionID, containerName, remot
 			defer os.RemoveAll(stage)
 			stagePath := filepath.Join(stage, path.Base(remotePath))
 			srcSpec := containerName + ":" + remotePath
+			var sourcePath string
 			if container.IsLocal(sessionID) {
-				if err := b.runtimeCp(sessionID, srcSpec, stagePath); err != nil {
+				if err := b.runtimeCpCancel(sessionID, srcSpec, stagePath, setCancel); err != nil {
+					return err
+				}
+				sourcePath = stagePath
+			} else {
+				client := b.ssh.Client(sessionID)
+				if client == nil {
+					return errors.New("会话已断开")
+				}
+				hostStage := fmt.Sprintf("/tmp/.dox-stage-%s", strings.ReplaceAll(uuidString(), "-", "")[:8])
+				if _, err := sshsvc.RunCapture(client, shellRun("mkdir -p -- "+shQuote(hostStage)), 30*time.Second, 1<<20); err != nil {
+					return err
+				}
+				defer func() {
+					if c := b.ssh.Client(sessionID); c != nil {
+						_, _ = sshsvc.RunCapture(c, shellRun("rm -rf -- "+shQuote(hostStage)), 30*time.Second, 1<<20)
+					} else if sc2, err := b.ssh.SFTP(sessionID); err == nil {
+						_ = removeRecursiveSFTP(sc2, hostStage)
+					}
+				}()
+				hostDst := path.Join(hostStage, path.Base(remotePath))
+				if err := b.runtimeCpCancel(sessionID, srcSpec, hostDst, setCancel); err != nil {
 					return err
 				}
 				if isCanceled() {
 					return errors.New("__transfer_canceled__")
 				}
-				in, err := os.Open(stagePath)
+				sc, err := b.ssh.SFTP(sessionID)
 				if err != nil {
 					return err
 				}
-				defer in.Close()
+				rf, err := sc.Open(hostDst)
+				if err != nil {
+					return err
+				}
+				defer rf.Close()
 				if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
 					return err
 				}
-				out, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+				localTmp := localPath + ".dox-part-" + strings.ReplaceAll(uuidString(), "-", "")[:8]
+				lf, err := os.OpenFile(localTmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 				if err != nil {
 					return err
 				}
+				done := false
+				defer func() {
+					if !done {
+						_ = lf.Close()
+						_ = os.Remove(localTmp)
+					}
+				}()
 				buf := make([]byte, 256*1024)
 				var copied int64
 				for {
 					if isCanceled() {
-						out.Close()
-						_ = os.Remove(localPath)
 						return errors.New("__transfer_canceled__")
 					}
-					n, rerr := in.Read(buf)
+					n, rerr := rf.Read(buf)
 					if n > 0 {
-						if _, werr := out.Write(buf[:n]); werr != nil {
-							out.Close()
+						if _, werr := lf.Write(buf[:n]); werr != nil {
 							return werr
 						}
 						copied += int64(n)
@@ -821,55 +1301,52 @@ func (b *DoxBridge) enqueueContainerDownloadFile(sessionID, containerName, remot
 						break
 					}
 					if rerr != nil {
-						out.Close()
 						return rerr
 					}
 				}
-				return out.Close()
+				if err := lf.Close(); err != nil {
+					return err
+				}
+				if err := os.Rename(localTmp, localPath); err != nil {
+					return err
+				}
+				done = true
+				return nil
 			}
-			client := b.ssh.Client(sessionID)
-			if client == nil {
-				return errors.New("会话已断开")
+			// local container: copy staged file next to destination then rename so
+			// cancelling mid-copy never truncates/deletes a pre-existing file.
+			if isCanceled() {
+				return errors.New("__transfer_canceled__")
 			}
-			hostStage := fmt.Sprintf("/tmp/.dox-stage-%s", strings.ReplaceAll(uuidString(), "-", "")[:8])
-			if _, err := sshsvc.RunCapture(client, shellRun("mkdir -p -- "+shQuote(hostStage)), 30*time.Second, 1<<20); err != nil {
-				return err
-			}
-			defer func() {
-				_, _ = sshsvc.RunCapture(client, shellRun("rm -rf -- "+shQuote(hostStage)), 30*time.Second, 1<<20)
-			}()
-			hostDst := path.Join(hostStage, path.Base(remotePath))
-			if err := b.runtimeCp(sessionID, srcSpec, hostDst); err != nil {
-				return err
-			}
-			sc, err := b.ssh.SFTP(sessionID)
+			in, err := os.Open(sourcePath)
 			if err != nil {
 				return err
 			}
-			rf, err := sc.Open(hostDst)
-			if err != nil {
-				return err
-			}
-			defer rf.Close()
+			defer in.Close()
 			if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
 				return err
 			}
-			lf, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+			localTmp := localPath + ".dox-part-" + strings.ReplaceAll(uuidString(), "-", "")[:8]
+			out, err := os.OpenFile(localTmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 			if err != nil {
 				return err
 			}
+			done := false
+			defer func() {
+				if !done {
+					_ = out.Close()
+					_ = os.Remove(localTmp)
+				}
+			}()
 			buf := make([]byte, 256*1024)
 			var copied int64
 			for {
 				if isCanceled() {
-					lf.Close()
-					_ = os.Remove(localPath)
 					return errors.New("__transfer_canceled__")
 				}
-				n, rerr := rf.Read(buf)
+				n, rerr := in.Read(buf)
 				if n > 0 {
-					if _, werr := lf.Write(buf[:n]); werr != nil {
-						lf.Close()
+					if _, werr := out.Write(buf[:n]); werr != nil {
 						return werr
 					}
 					copied += int64(n)
@@ -879,27 +1356,63 @@ func (b *DoxBridge) enqueueContainerDownloadFile(sessionID, containerName, remot
 					break
 				}
 				if rerr != nil {
-					lf.Close()
 					return rerr
 				}
 			}
-			return lf.Close()
+			if err := out.Close(); err != nil {
+				return err
+			}
+			if err := os.Rename(localTmp, localPath); err != nil {
+				return err
+			}
+			done = true
+			return nil
 		})
 	return &t
 }
 
 func (b *DoxBridge) enqueueContainerDownloadDir(sessionID, containerName, remotePath, localDir string) ([]transfer.Task, error) {
+	if !container.ValidTarget(containerName) {
+		return nil, fmt.Errorf("容器名不合法：%q", containerName)
+	}
 	rootName := sanitizeName(path.Base(remotePath))
 	rootLocal := filepath.Join(localDir, rootName)
+	// Remote containers that have sh + tar stream one raw tar without relying on
+	// dox-agent or host-side staging files (Electron parity).
+	if !container.IsLocal(sessionID) {
+		if bin, err := b.runtimeBin(sessionID); err == nil && b.containerHasTar(sessionID, bin, containerName) {
+			cmd := shQuote(bin) + " exec -i " + shQuote(containerName) + " tar -cf - -C " +
+				shQuote(path.Dir(remotePath)) + " -- " + shQuote(path.Base(remotePath))
+			t, err := b.tr.EnqueueCommandTar(sessionID, localDir, remotePath, rootName+"/（容器整流）", cmd)
+			if err != nil {
+				return nil, err
+			}
+			return []transfer.Task{*t}, nil
+		}
+	}
+	if b.agentCapableAt(sessionID, containerName, archiveStreamMinVer) {
+		task := b.tr.EnqueueCustom(sessionID, containerName, transfer.DirDownload, rootLocal, remotePath, rootName+"/（agent 整流）", 0,
+			func(progress func(int64), setCancel func(func()), isCanceled func() bool) error {
+				return b.containerArchiveDownload(sessionID, containerName, remotePath, localDir, progress, setCancel, isCanceled)
+			})
+		return []transfer.Task{task}, nil
+	}
 	if err := os.MkdirAll(rootLocal, 0o755); err != nil {
 		return nil, err
 	}
+	gen := b.tr.Generation()
 	created := []transfer.Task{}
 	var walk func(rDir, lDir string) error
 	walk = func(rDir, lDir string) error {
+		if b.tr.IsStale(gen) {
+			return nil
+		}
 		raw, err := b.ag.Call(sessionID, containerName, "fs_list", map[string]any{"path": rDir})
 		if err != nil {
 			return err
+		}
+		if b.tr.IsStale(gen) {
+			return nil
 		}
 		var res struct {
 			Entries []struct {
@@ -913,6 +1426,9 @@ func (b *DoxBridge) enqueueContainerDownloadDir(sessionID, containerName, remote
 			return err
 		}
 		for _, e := range res.Entries {
+			if b.tr.IsStale(gen) {
+				break
+			}
 			if e.IsSymlink {
 				continue
 			}
@@ -934,6 +1450,9 @@ func (b *DoxBridge) enqueueContainerDownloadDir(sessionID, containerName, remote
 	}
 	if err := walk(remotePath, rootLocal); err != nil {
 		return created, err
+	}
+	if b.tr.IsStale(gen) {
+		return created, nil
 	}
 	if len(created) == 0 {
 		t := b.tr.EnqueueCustom(sessionID, containerName, transfer.DirDownload, rootLocal, remotePath, rootName+"/", 0,

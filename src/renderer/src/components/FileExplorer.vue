@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { ComposeVerb, DiskUsage, DroppedFile, FileEntry, TransferTask } from '@shared/types'
+import type { ComposeVerb, DiskUsage, DroppedFile, FileEntry, NativeFileDrop, TransferTask } from '@shared/types'
 import { BUNDLED_AGENT_VERSION, FS_MIN_AGENT_VERSION, agentVersionOlder } from '@shared/agentVersion'
 import { LOCAL_ID_PREFIX } from '@shared/sessionId'
 import { WIN_DRIVES, isWinPath, joinLocal, parentLocal } from '@shared/localPath'
@@ -1347,13 +1347,36 @@ async function openLocalPath(path: string): Promise<void> {
 }
 
 // ---- 拖拽上传 ----
-/** DataTransfer → DroppedFile（webUtils 解析真实路径；行 drop 与面板 drop 共用） */
+/** DataTransfer → DroppedFile（Electron webUtils 解析真实路径；行 drop 与面板 drop 共用） */
 function droppedFilesOf(e: DragEvent): DroppedFile[] {
   return [...(e.dataTransfer?.files ?? [])].map((f) => ({
     path: window.api.getPathForFile(f),
     name: f.name,
     size: f.size
   }))
+}
+
+function nativeDroppedFiles(paths: string[]): DroppedFile[] {
+  return paths
+    .filter(Boolean)
+    .map((p) => ({ path: p, name: p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p, size: 0 }))
+}
+
+let offNativeDrop: (() => void) | null = null
+
+/** Wails 原生文件拖入：路径来自宿主，落点元素带 data-drop-dir（行）或面板默认目录 */
+function onNativeDrop(drop: NativeFileDrop): void {
+  if (!drop.files?.length) return
+  const t = drop.target
+  const el = t && Number.isFinite(t.x) && Number.isFinite(t.y) ? document.elementFromPoint(t.x, t.y) : null
+  if (!explorerEl.value || !el || !explorerEl.value.contains(el)) return
+  dragOver.value = false
+  dropRowPath.value = null
+  const attrDir = t?.attributes?.['data-drop-dir']
+  const dir =
+    attrDir ||
+    (mode.value === 'project' ? (treeRef.value?.selectedDirOrRoot() ?? projectRoot.value) : cwd.value)
+  enqueueTo(dir, nativeDroppedFiles(drop.files))
 }
 
 function enqueueTo(dir: string, files: DroppedFile[]): void {
@@ -1364,6 +1387,8 @@ function enqueueTo(dir: string, files: DroppedFile[]): void {
 function onDrop(e: DragEvent): void {
   dragOver.value = false
   dropRowPath.value = null
+  // Wails：File 对象没有 path，真实路径经原生 files-dropped 事件到达
+  if (window.api.onFilesDropped) return
   const files = droppedFilesOf(e)
   // 项目模式落到树的选中目录（或根），browse 落当前目录
   const dir = mode.value === 'project' ? (treeRef.value?.selectedDirOrRoot() ?? projectRoot.value) : cwd.value
@@ -1391,6 +1416,7 @@ function onRowDrop(e: DragEvent, entry: FileEntry): void {
   e.stopPropagation()
   dragOver.value = false
   dropRowPath.value = null
+  if (window.api.onFilesDropped) return
   enqueueTo(entry.isDir ? entry.path : parentOf(entry.path), droppedFilesOf(e))
 }
 
@@ -1649,6 +1675,7 @@ watch(
 onMounted(() => {
   window.addEventListener('mousedown', onMouseNav, true)
   window.addEventListener('dragend', onDragEnd)
+  offNativeDrop = window.api.onFilesDropped?.(onNativeDrop) ?? null
   watchTransfers()
   watchFsEvents()
   scheduleFsWatchSync()
@@ -1678,6 +1705,8 @@ onBeforeUnmount(() => {
   })
   window.removeEventListener('mousedown', onMouseNav, true)
   window.removeEventListener('dragend', onDragEnd)
+  offNativeDrop?.()
+  offNativeDrop = null
   unsubscribeTransfers?.()
   unsubscribeFsWatch?.()
   if (fsWatchTimer !== null) window.clearTimeout(fsWatchTimer)
@@ -1702,6 +1731,7 @@ onBeforeUnmount(() => {
     :class="{ 'drag-over': dragOver }"
     :style="{ width: panelWidth + 'px' }"
     tabindex="0"
+    data-file-drop-target
     @keydown="onKeydown"
     @dragover.prevent="dragOver = true"
     @dragleave.prevent="((dragOver = false), (dropRowPath = null))"
@@ -1868,6 +1898,8 @@ onBeforeUnmount(() => {
         :key="entry.path"
         class="row"
         :class="{ selected: isSelected(entry), 'drop-target': dropRowPath === entry.path }"
+        data-file-drop-target
+        :data-drop-dir="entry.isDir ? entry.path : parentOf(entry.path)"
         @click="onRowClick($event, entry, index)"
         @contextmenu.prevent="onRowContextMenu($event, entry, index)"
         @dblclick="openEntry(entry)"

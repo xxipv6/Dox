@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -404,10 +405,30 @@ func sanitizeName(name string) string {
 	if name == "" {
 		return "download"
 	}
-	repl := strings.NewReplacer("<", "_", ">", "_", ":", "_", `"`, "_", "/", "_", `\`, "_", "|", "_", "?", "_", "*", "_")
-	out := strings.TrimRight(repl.Replace(name), ". ")
+	if runtime.GOOS != "windows" {
+		if name == "." || name == ".." {
+			return "download"
+		}
+		return name
+	}
+	var b strings.Builder
+	for _, r := range name {
+		if r < 0x20 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			b.WriteByte('_')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.TrimRight(b.String(), ". ")
 	if out == "" || out == "." || out == ".." {
 		return "download"
+	}
+	reserved := []string{"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
+	upper := strings.ToUpper(strings.Split(out, ".")[0])
+	for _, res := range reserved {
+		if upper == res {
+			return "_" + out
+		}
 	}
 	return out
 }

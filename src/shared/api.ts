@@ -23,6 +23,7 @@ import type {
   ImagePullEvent,
   LayoutSnapshot,
   LocalShellInfo,
+  NativeFileDrop,
   ProcListResult,
   RemoteFileContent,
   SavedSession,
@@ -346,6 +347,11 @@ export interface DoxApi {
 
   /** 拖拽事件中把 File 对象解析为本地绝对路径（webUtils） */
   getPathForFile(file: File): string
+  /**
+   * 订阅操作系统文件拖入事件（Wails 原生拖放：返回真实绝对路径与落点元素属性）。
+   * 仅在 Wails 壳提供；旧 Electron 壳不实现，继续走 HTML5 drop + getPathForFile。
+   */
+  onFilesDropped?(cb: (drop: NativeFileDrop) => void): () => void
 
   // ---- 端口转发 ----
   listForwards(): Promise<ForwardRule[]>

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -440,10 +441,20 @@ func toPosixRel(rel string) string {
 }
 
 func sanitizeWinName(name string) string {
-	// mirrors fsSafe.sanitizeWinName closely enough for transfer targets
-	repl := strings.NewReplacer("<", "_", ">", "_", ":", "_", `"`, "_", "/", "_", `\`, "_", "|", "_", "?", "_", "*", "_")
-	out := repl.Replace(name)
-	out = strings.TrimRight(out, ". ")
+	if runtime.GOOS != "windows" {
+		return name
+	}
+	// Mirrors fsSafe.sanitizeWinName: invalid Windows chars including control
+	// bytes, trailing dots/spaces, and reserved device names.
+	var b strings.Builder
+	for _, r := range name {
+		if r < 0x20 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			b.WriteByte('_')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.TrimRight(b.String(), ". ")
 	if out == "" || out == "." || out == ".." {
 		return "_"
 	}

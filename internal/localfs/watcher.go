@@ -15,11 +15,12 @@ type WatchEvent struct {
 }
 
 type watchGroup struct {
-	watcher *fsnotify.Watcher
-	dirs    map[string]bool
-	dirty   map[string]bool
-	timer   *time.Timer
-	done    chan struct{}
+	watcher   *fsnotify.Watcher
+	dirs      map[string]bool
+	dirty     map[string]bool
+	timer     *time.Timer
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 // Watcher watches local directories per session and coalesces changes every 300ms.
@@ -48,6 +49,10 @@ func (w *Watcher) SetDirs(sessionID string, dirs []string) {
 		keep[d] = true
 	}
 	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
 	if len(keep) == 0 {
 		g := w.groups[sessionID]
 		delete(w.groups, sessionID)
@@ -118,13 +123,10 @@ func closeGroup(g *watchGroup) {
 	if g == nil {
 		return
 	}
-	select {
-	case <-g.done:
-		return
-	default:
-	}
-	close(g.done)
-	_ = g.watcher.Close()
+	g.closeOnce.Do(func() {
+		close(g.done)
+		_ = g.watcher.Close()
+	})
 }
 
 func (w *Watcher) toNative(sessionID, logical string) string {

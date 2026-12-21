@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ func newTestBridge(t *testing.T) *DoxBridge {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("DOX_USER_DATA_DIR", dir)
+	isolateTestKeychain(t)
 	return newBridge(store.New(dir), secrets.New(dir), time.Now(), localpty.Scripts{})
 }
 
@@ -66,6 +68,9 @@ func TestBridgeSettingsAndLayout(t *testing.T) {
 }
 
 func TestBridgeSessionsEncryptCredential(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+		t.Skip("platform credential encryption is not implemented on " + runtime.GOOS)
+	}
 	b := newTestBridge(t)
 	if res := mustCall(t, b, "listSessions"); res != "[]" {
 		t.Fatalf("initial sessions = %q", res)
@@ -84,8 +89,16 @@ func TestBridgeSessionsEncryptCredential(t *testing.T) {
 	if err := json.Unmarshal([]byte(pwSaved), &ps); err != nil || ps.ID == "" {
 		t.Fatalf("saved pw = %q err=%v", pwSaved, err)
 	}
+	passSaved := mustCall(t, b, "saveSession", map[string]any{
+		"name": "k", "host": "h", "port": 22, "username": "u", "authType": "key",
+		"privateKeyPath": "/k", "passphrase": "key-secret",
+	})
+	var ks store.SavedSession
+	if err := json.Unmarshal([]byte(passSaved), &ks); err != nil || ks.ID == "" {
+		t.Fatalf("saved passphrase = %q err=%v", passSaved, err)
+	}
 	list := mustCall(t, b, "listSessions")
-	if strings.Contains(list, "secret") || !strings.Contains(list, ps.ID) {
+	if strings.Contains(list, "secret") || !strings.Contains(list, ps.ID) || !strings.Contains(list, ks.ID) {
 		t.Fatalf("list = %s", list)
 	}
 	raw, err := os.ReadFile(filepath.Join(os.Getenv("DOX_USER_DATA_DIR"), "dox-config.json"))
@@ -99,9 +112,67 @@ func TestBridgeSessionsEncryptCredential(t *testing.T) {
 	if err != nil || conn.Password != "secret" {
 		t.Fatalf("resolved = %+v err=%v", conn, err)
 	}
+	kconn, err := b.st.ResolveConnection(ks.ID)
+	if err != nil || kconn.Passphrase != "key-secret" {
+		t.Fatalf("resolved key = %+v err=%v", kconn, err)
+	}
 	mustCall(t, b, "deleteSession", ps.ID)
 	mustCall(t, b, "deleteSession", s.ID)
+	mustCall(t, b, "deleteSession", ks.ID)
 	if res := mustCall(t, b, "listSessions"); res != "[]" {
+		t.Fatalf("after delete = %q", res)
+	}
+}
+
+func TestBridgeAIAccountEncryptCredential(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+		t.Skip("platform credential encryption is not implemented on " + runtime.GOOS)
+	}
+	b := newTestBridge(t)
+	// Disable background usage refresh so the test never calls external AI endpoints.
+	b.ai.Close()
+	b.ai = nil
+	mustCall(t, b, "aiAccountSave", map[string]any{
+		"name": "DeepSeek", "provider": "deepseek", "apiKey": "sk-test-secret",
+	})
+	list := mustCall(t, b, "aiAccountList")
+	if strings.Contains(list, "sk-test-secret") || strings.Contains(list, "encryptedKey") {
+		t.Fatalf("list leaks key: %s", list)
+	}
+	var accounts []store.AIAccountSummary
+	if err := json.Unmarshal([]byte(list), &accounts); err != nil || len(accounts) != 1 {
+		t.Fatalf("accounts = %s err=%v", list, err)
+	}
+	acc := accounts[0]
+	raw, err := os.ReadFile(filepath.Join(os.Getenv("DOX_USER_DATA_DIR"), "dox-config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "sk-test-secret") || !strings.Contains(string(raw), `"encryptedKey": "enc:`) {
+		t.Fatalf("api key not encrypted on disk: %s", raw)
+	}
+	provider, key, err := b.st.ResolveAIKey(acc.ID)
+	if err != nil || provider != "deepseek" || key != "sk-test-secret" {
+		t.Fatalf("resolved key = %q %q %v", provider, key, err)
+	}
+	// Editing the account without re-entering the key preserves the stored ciphertext.
+	mustCall(t, b, "aiAccountSave", map[string]any{
+		"id": acc.ID, "name": "DeepSeek renamed", "provider": "deepseek",
+	})
+	_, key, err = b.st.ResolveAIKey(acc.ID)
+	if err != nil || key != "sk-test-secret" {
+		t.Fatalf("key after edit = %q err=%v", key, err)
+	}
+	// Entering a new key replaces it.
+	mustCall(t, b, "aiAccountSave", map[string]any{
+		"id": acc.ID, "name": "DeepSeek renamed", "provider": "deepseek", "apiKey": "sk-rotated",
+	})
+	_, key, err = b.st.ResolveAIKey(acc.ID)
+	if err != nil || key != "sk-rotated" {
+		t.Fatalf("rotated key = %q err=%v", key, err)
+	}
+	mustCall(t, b, "aiAccountDelete", acc.ID)
+	if res := mustCall(t, b, "aiAccountList"); res != "[]" {
 		t.Fatalf("after delete = %q", res)
 	}
 }
@@ -153,6 +224,75 @@ func TestBridgeLocalShellsAndTerminal(t *testing.T) {
 	}
 	if n := len(b.local.ActiveSessions()); n != 0 {
 		t.Fatalf("active sessions after disconnect = %d", n)
+	}
+}
+
+func TestBridgeRendererReloadKeepsLocalTerminalUsable(t *testing.T) {
+	b := newTestBridge(t)
+	defer b.shutdown()
+	mustCall(t, b, "cliCommandReady")
+	id := ""
+	if err := json.Unmarshal([]byte(mustCall(t, b, "connectLocal", map[string]any{"cols": 100, "rows": 30}, "", "")), &id); err != nil || !strings.HasPrefix(id, "local-") {
+		t.Fatalf("first connectLocal id=%q err=%v", id, err)
+	}
+	// A second renderer-ready call is a page reload: old PTYs are closed but new
+	// local terminals must still be startable.
+	mustCall(t, b, "cliCommandReady")
+	id2 := ""
+	if err := json.Unmarshal([]byte(mustCall(t, b, "connectLocal", map[string]any{"cols": 100, "rows": 30}, "", "")), &id2); err != nil || !strings.HasPrefix(id2, "local-") {
+		t.Fatalf("connectLocal after reload id=%q err=%v", id2, err)
+	}
+	mustCall(t, b, "disconnect", id2)
+}
+
+func TestBridgeContainerTerminalRoutesInput(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("cmd.exe pty test runs on Windows")
+	}
+	b := newTestBridge(t)
+	defer b.shutdown()
+	var mu sync.Mutex
+	var out strings.Builder
+	id, err := b.local.StartCommand([]string{"cmd.exe"}, 100, 30)
+	if err != nil {
+		t.Fatalf("StartCommand: %v", err)
+	}
+	b.setEventSink(func(ch string, args ...any) {
+		if ch != "ssh:data" || len(args) != 2 || args[0] != id {
+			return
+		}
+		raw, err := base64.StdEncoding.DecodeString(args[1].(string))
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		out.Write(raw)
+		mu.Unlock()
+	})
+	payload := base64.StdEncoding.EncodeToString([]byte("echo DOX_CTR_INPUT_OK\r\n"))
+	if _, err := b.Call("input", `["`+id+`",{"__type":"bytes","data":"`+payload+`"}]`); err != nil {
+		t.Fatal(err)
+	}
+	mustCall(t, b, "resize", id, 120, 40)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		got := out.String()
+		mu.Unlock()
+		if strings.Contains(got, "DOX_CTR_INPUT_OK") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	mu.Lock()
+	got := out.String()
+	mu.Unlock()
+	if !strings.Contains(got, "DOX_CTR_INPUT_OK") {
+		t.Fatalf("container terminal input not routed; output=%q", got)
+	}
+	mustCall(t, b, "disconnect", id)
+	if n := len(b.local.ActiveSessions()); n != 0 {
+		t.Fatalf("container session still active after disconnect: %d", n)
 	}
 }
 

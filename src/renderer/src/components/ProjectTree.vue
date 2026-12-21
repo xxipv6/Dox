@@ -449,6 +449,7 @@ function onRowDrop(e: DragEvent, entry: FileEntry): void {
   // 关键：不能冒泡到 .explorer 根的 @drop —— 否则一次拖拽入队两批任务
   e.stopPropagation()
   dropRowPath.value = null
+  if (window.api.onFilesDropped) return
   const files: DroppedFile[] = [...(e.dataTransfer?.files ?? [])].map((f) => ({
     path: window.api.getPathForFile(f),
     name: f.name,
@@ -658,6 +659,8 @@ onBeforeUnmount(() => {
         }"
         :style="{ paddingLeft: `${row.depth * INDENT_PX + ROW_PAD_PX}px` }"
         :data-path="row.kind === 'entry' ? row.entry.path : undefined"
+        :data-file-drop-target="row.kind === 'entry' ? '' : undefined"
+        :data-drop-dir="row.kind === 'entry' ? (row.entry.isDir ? row.entry.path : parentDirOf(row.entry.path)) : undefined"
         @click="row.kind === 'entry' ? onRowActivate($event, row.entry) : undefined"
         @dblclick="row.kind === 'entry' && !row.entry.isDir ? emit('openFile', row.entry) : undefined"
         @contextmenu.prevent="row.kind === 'entry' ? onRowMenu($event, row.entry) : undefined"

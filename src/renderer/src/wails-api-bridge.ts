@@ -309,6 +309,7 @@ async function installWailsApi(): Promise<void> {
     onTransferUpdate: (cb) => listen('transfer:update', cb),
 
     getPathForFile: (file) => (file as File & { path?: string }).path ?? '',
+    onFilesDropped: (cb) => listen('files-dropped', cb),
 
     // ---- forwards ----
     listForwards: () => call('listForwards', []),

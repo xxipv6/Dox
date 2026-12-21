@@ -244,10 +244,24 @@ func (m *Manager) Close(id string) {
 	}
 }
 
-// CloseAll kills every local session.
+// CloseAll kills every local session and prevents new ones from starting.
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
 	m.closed = true
+	ids := make([]string, 0, len(m.sessions))
+	for id := range m.sessions {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		m.Close(id)
+	}
+}
+
+// Reset kills every active local session but keeps the manager usable. Used
+// when the renderer page reloads and its old PTYs have no owner anymore.
+func (m *Manager) Reset() {
+	m.mu.Lock()
 	ids := make([]string, 0, len(m.sessions))
 	for id := range m.sessions {
 		ids = append(ids, id)
@@ -283,6 +297,9 @@ func isDriveLetterPath(p string) bool {
 // case-insensitively so Windows never receives duplicate Path/PATH entries.
 func buildEnv(extra map[string]string) []string {
 	base := os.Environ()
+	if len(extra) == 0 && os.Getenv("TERM") == "" {
+		extra = map[string]string{"TERM": "xterm-256color"}
+	}
 	if len(extra) == 0 {
 		return base
 	}

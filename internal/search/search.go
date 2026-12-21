@@ -16,14 +16,17 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/xxipv6/Dox/internal/localenv"
 	"github.com/xxipv6/Dox/internal/procutil"
 	"github.com/xxipv6/Dox/internal/sshsvc"
 )
@@ -35,6 +38,10 @@ const (
 	timeoutMs     = 30_000
 	batchSize     = 200
 	batchInterval = 50 * time.Millisecond
+
+	searchMinAgentVersion = "0.7.0"
+	nodeMaxFileBytes      = 32 * 1024 * 1024
+	nodeBudget            = 8 * time.Second
 )
 
 type Match struct {
@@ -72,6 +79,7 @@ type Options struct {
 type running struct {
 	mu       sync.Mutex
 	canceled bool
+	stopped  bool
 	cancelFn func()
 	emitted  bool
 	matches  int
@@ -82,9 +90,9 @@ type running struct {
 func (r *running) setCancel(fn func()) {
 	r.mu.Lock()
 	r.cancelFn = fn
-	was := r.canceled
+	fire := r.canceled || r.stopped
 	r.mu.Unlock()
-	if was && fn != nil {
+	if fire && fn != nil {
 		fn()
 	}
 }
@@ -92,6 +100,22 @@ func (r *running) setCancel(fn func()) {
 func (r *running) cancel() {
 	r.mu.Lock()
 	r.canceled = true
+	fn := r.cancelFn
+	r.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// stopEngine halts the running engine (e.g. result cap reached) without
+// marking the search as user-canceled, so the done event reports truncated.
+func (r *running) stopEngine() {
+	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return
+	}
+	r.stopped = true
 	fn := r.cancelFn
 	r.mu.Unlock()
 	if fn != nil {
@@ -226,8 +250,8 @@ func (m *Manager) detectEngine(p StartParams) (string, error) {
 		if !installed {
 			return "", fmt.Errorf("在容器里搜索需要容器助手（dox-agent），请在侧栏「远程助手」安装到容器 %s", p.Container)
 		}
-		if version != "" && !agentVersionAtLeast(version, "0.6.0") {
-			return "", fmt.Errorf("容器内搜索需要容器助手 v0.6.0（当前 v%s），请在侧栏「远程助手」升级", version)
+		if version != "" && !agentVersionAtLeast(version, searchMinAgentVersion) {
+			return "", fmt.Errorf("容器内搜索需要容器助手 v%s（当前 v%s），请在侧栏「远程助手」升级", searchMinAgentVersion, version)
 		}
 		return "agent", nil
 	}
@@ -235,11 +259,11 @@ func (m *Manager) detectEngine(p StartParams) (string, error) {
 		if m.opts.IsWsl != nil && m.opts.IsWsl(p.FsSessionID) {
 			return "node", nil
 		}
-		if _, err := exec.LookPath("rg"); err == nil {
+		if _, err := localenv.LookPath("rg"); err == nil {
 			return "rg", nil
 		}
 		if runtime.GOOS != "windows" {
-			if _, err := exec.LookPath("grep"); err == nil {
+			if _, err := localenv.LookPath("grep"); err == nil {
 				return "grep", nil
 			}
 		}
@@ -247,7 +271,7 @@ func (m *Manager) detectEngine(p StartParams) (string, error) {
 	}
 	if m.opts.Agent != nil {
 		installed, version := m.opts.Agent.AgentStatus(p.FsSessionID, "")
-		if installed && (version == "" || agentVersionAtLeast(version, "0.6.0")) {
+		if installed && (version == "" || agentVersionAtLeast(version, searchMinAgentVersion)) {
 			return "agent", nil
 		}
 	}
@@ -261,22 +285,38 @@ func (m *Manager) detectEngine(p StartParams) (string, error) {
 	return "grep", nil
 }
 
+var agentVersionRe = regexp.MustCompile(`^v?(\d+)\.(\d+)(?:\.(\d+))?`)
+
+func parseAgentVersion(v string) ([3]int, bool) {
+	m := agentVersionRe.FindStringSubmatch(strings.TrimSpace(v))
+	if m == nil {
+		return [3]int{}, false
+	}
+	var out [3]int
+	for i := 0; i < 3; i++ {
+		if i+1 < len(m) && m[i+1] != "" {
+			n, err := strconv.Atoi(m[i+1])
+			if err != nil {
+				return [3]int{}, false
+			}
+			out[i] = n
+		}
+	}
+	return out, true
+}
+
 func agentVersionAtLeast(v, min string) bool {
-	re := regexp.MustCompile(`^v?(\d+)\.(\d+)`)
-	a := re.FindStringSubmatch(v)
-	b := re.FindStringSubmatch(min)
-	if a == nil || b == nil {
+	a, okA := parseAgentVersion(v)
+	b, okB := parseAgentVersion(min)
+	if !okA || !okB {
 		return false
 	}
-	var amaj, amin, bmaj, bmin int
-	_, _ = fmt.Sscanf(a[1], "%d", &amaj)
-	_, _ = fmt.Sscanf(a[2], "%d", &amin)
-	_, _ = fmt.Sscanf(b[1], "%d", &bmaj)
-	_, _ = fmt.Sscanf(b[2], "%d", &bmin)
-	if amaj != bmaj {
-		return amaj > bmaj
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			return a[i] > b[i]
+		}
 	}
-	return amin >= bmin
+	return true
 }
 
 func (m *Manager) drive(runID string, slot *running, engine string, p StartParams) {
@@ -321,12 +361,13 @@ func (m *Manager) drive(runID string, slot *running, engine string, p StartParam
 		if room <= 0 {
 			batchMu.Unlock()
 			truncatedFlag = true
-			slot.cancel()
+			slot.stopEngine()
 			return
 		}
 		if len(ms) > room {
 			ms = ms[:room]
 			truncatedFlag = true
+			slot.stopEngine()
 		}
 		batch = append(batch, ms...)
 		if len(batch) >= batchSize {
@@ -567,6 +608,9 @@ func (m *Manager) execStream(slot *running, sessionID string, argv []string, lin
 
 	isLocal := m.opts.IsLocal != nil && m.opts.IsLocal(sessionID)
 	if isLocal {
+		if p, err := localenv.LookPath(argv[0]); err == nil {
+			argv = append([]string{p}, argv[1:]...)
+		}
 		cmd := exec.Command(argv[0], argv[1:]...)
 		procutil.HideWindow(cmd)
 		o, err := cmd.StdoutPipe()
@@ -620,9 +664,9 @@ func (m *Manager) execStream(slot *running, sessionID string, argv []string, lin
 		kill = func() { _ = sess.Close() }
 	}
 	slot.setCancel(kill)
-	timedOut := false
+	var timedOut atomic.Bool
 	timer := time.AfterFunc(timeoutMs*time.Millisecond, func() {
-		timedOut = true
+		timedOut.Store(true)
 		kill()
 	})
 	var wg sync.WaitGroup
@@ -673,12 +717,15 @@ func (m *Manager) execStream(slot *running, sessionID string, argv []string, lin
 			}
 		}
 	}
-	canceled := slot.isCanceled() || (timedOut && slot.isCanceled())
-	if timedOut && !slot.isCanceled() {
-		// Overall timeout behaves like a truncated/canceled search with partial results.
-		canceled = true
+	if slot.isCanceled() {
+		return code, true, stderr, nil
 	}
-	return code, canceled, stderr, nil
+	if timedOut.Load() {
+		// Timeout is an error, not a user cancel: zero hits emits error; partial
+		// hits end with truncated=true, canceled=false.
+		return code, false, stderr, errors.New("搜索超时（30 秒），已停止")
+	}
+	return code, false, stderr, nil
 }
 
 func (m *Manager) cachedRg(sessionID string) string {
@@ -841,6 +888,8 @@ func (m *Manager) runNode(slot *running, p StartParams, push func([]Match)) (int
 		root = m.opts.ToNative(p.FsSessionID, root)
 	}
 	excluded := map[string]bool{".git": true, ".hg": true, ".svn": true, "node_modules": true}
+	started := time.Now()
+	budgetHit := false
 	var files []string
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -852,6 +901,10 @@ func (m *Manager) runNode(slot *running, p StartParams, push func([]Match)) (int
 		if slot.isCanceled() {
 			return filepath.SkipAll
 		}
+		if time.Since(started) > nodeBudget {
+			budgetHit = true
+			return filepath.SkipAll
+		}
 		if d.IsDir() {
 			if path != root && excluded[d.Name()] {
 				return filepath.SkipDir
@@ -861,7 +914,7 @@ func (m *Manager) runNode(slot *running, p StartParams, push func([]Match)) (int
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		if info, err := d.Info(); err == nil && info.Size() > 2*1024*1024 {
+		if info, err := d.Info(); err == nil && info.Size() > nodeMaxFileBytes {
 			return nil
 		}
 		files = append(files, path)
@@ -872,15 +925,44 @@ func (m *Manager) runNode(slot *running, p StartParams, push func([]Match)) (int
 	}
 	sort.Strings(files)
 	filesSearched := 0
-	truncated := false
+	truncated := budgetHit
 	var total int
 	for _, f := range files {
-		if slot.isCanceled() || total >= maxTotal {
+		if slot.isCanceled() {
 			truncated = true
 			break
 		}
-		data, err := os.ReadFile(f)
-		if err != nil || bytes.IndexByte(data, 0) >= 0 {
+		if time.Since(started) > nodeBudget {
+			truncated = true
+			break
+		}
+		if total >= maxTotal {
+			truncated = true
+			break
+		}
+		fh, err := os.Open(f)
+		if err != nil {
+			continue
+		}
+		head := make([]byte, 512)
+		n, herr := io.ReadFull(fh, head)
+		if herr != nil && !errors.Is(herr, io.EOF) && !errors.Is(herr, io.ErrUnexpectedEOF) {
+			_ = fh.Close()
+			continue
+		}
+		if bytes.IndexByte(head[:n], 0) >= 0 {
+			_ = fh.Close()
+			continue
+		}
+		rest, rerr := io.ReadAll(io.LimitReader(fh, nodeMaxFileBytes-int64(n)+1))
+		_ = fh.Close()
+		if rerr != nil {
+			continue
+		}
+		data := make([]byte, 0, n+len(rest))
+		data = append(data, head[:n]...)
+		data = append(data, rest...)
+		if bytes.IndexByte(data[n:], 0) >= 0 {
 			continue
 		}
 		filesSearched++
@@ -897,7 +979,6 @@ func (m *Manager) runNode(slot *running, p StartParams, push func([]Match)) (int
 			if col < 0 {
 				continue
 			}
-			// convert byte col? pure go strings.Index returns byte offset, matching rg semantics.
 			matches = append(matches, Match{Path: logicalPath, Line: i + 1, Col: col, Text: truncatePreview(line)})
 			perFile++
 			if perFile >= maxPerFile {
@@ -916,7 +997,6 @@ func (m *Manager) runNode(slot *running, p StartParams, push func([]Match)) (int
 			time.Sleep(time.Millisecond)
 		}
 	}
-	_ = filesSearched
 	return filesSearched, truncated, nil
 }
 

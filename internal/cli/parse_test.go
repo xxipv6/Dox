@@ -1,8 +1,17 @@
 package cli
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 func TestParseArgv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		got := ParseArgv([]string{"dox.exe", "--cli=local", `--cwd=C:\work\dir"`})
+		if got == nil || got.Kind != "local" || got.Cwd != `C:\work\dir` {
+			t.Fatalf("windows trailing quote not stripped: %+v", got)
+		}
+	}
 	tests := []struct {
 		name string
 		argv []string

@@ -108,6 +108,7 @@ type session struct {
 	shell     *ssh.Session
 	stdin     io.WriteCloser
 	transport bool
+	orphaned  bool
 	savedID   string
 	config    *Config
 	termCols  int
@@ -120,8 +121,12 @@ type session struct {
 	sftp      *sftp.Client
 	gen       int
 	closedGen int
-	kaStop    chan struct{}
-	kaOnce    sync.Once
+	ka        *keepaliveHandle
+}
+
+type keepaliveHandle struct {
+	stop chan struct{}
+	once sync.Once
 }
 
 // NewManager creates an SSH session manager.
@@ -342,11 +347,18 @@ func (m *Manager) Resize(id string, cols, rows int) {
 	}
 }
 
-// Disconnect closes a session intentionally (no reconnect).
+// Disconnect closes a session intentionally (no reconnect). If the host
+// session still carries remote container exec channels it becomes an orphan
+// transport instead, so container tabs keep running (Dev Containers style).
 func (m *Manager) Disconnect(id string) {
+	m.disconnect(id, false)
+}
+
+func (m *Manager) disconnect(id string, force bool) {
 	m.mu.Lock()
 	if cs := m.containers[id]; cs != nil {
 		delete(m.containers, id)
+		parent := cs.parent
 		m.mu.Unlock()
 		cs.closeOne.Do(func() {
 			if cs.stdin != nil {
@@ -354,12 +366,29 @@ func (m *Manager) Disconnect(id string) {
 			}
 			_ = cs.sess.Close()
 		})
-		m.emitStatus(MapStatus{ID: id, Status: "closed"})
+		cs.closedOnce.Do(func() {
+			m.emitStatus(MapStatus{ID: id, Status: "closed"})
+		})
+		m.releaseOrphanIfDrained(parent)
 		return
 	}
 	s := m.sessions[id]
 	if s == nil {
 		m.mu.Unlock()
+		return
+	}
+	if !force && !s.orphaned && m.hasContainersLocked(id) {
+		s.orphaned = true
+		s.transport = true
+		shell, stdin := s.shell, s.stdin
+		s.shell, s.stdin = nil, nil
+		m.mu.Unlock()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
+		if shell != nil {
+			_ = shell.Close()
+		}
 		return
 	}
 	delete(m.sessions, id)
@@ -382,16 +411,72 @@ func (m *Manager) Disconnect(id string) {
 	m.fireClosed(id)
 }
 
-// DisconnectAll closes every session (app shutdown).
+func (m *Manager) hasContainersLocked(parentID string) bool {
+	for _, cs := range m.containers {
+		if cs.parent == parentID {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) releaseOrphanIfDrained(parentID string) {
+	m.mu.Lock()
+	if m.hasContainersLocked(parentID) {
+		m.mu.Unlock()
+		return
+	}
+	s := m.sessions[parentID]
+	if s == nil || !s.orphaned {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+	m.disconnect(parentID, true)
+}
+
+// StopContainersBySession closes every remote container exec channel riding on
+// parentID, emitting closed for each. Used when the parent connection is gone.
+func (m *Manager) StopContainersBySession(parentID string) {
+	m.mu.Lock()
+	var list []*containerSess
+	for id, cs := range m.containers {
+		if cs.parent == parentID {
+			delete(m.containers, id)
+			list = append(list, cs)
+		}
+	}
+	m.mu.Unlock()
+	for _, cs := range list {
+		cs.closeOne.Do(func() {
+			if cs.stdin != nil {
+				_ = cs.stdin.Close()
+			}
+			_ = cs.sess.Close()
+		})
+		cs.closedOnce.Do(func() {
+			m.emitStatus(MapStatus{ID: cs.id, Status: "closed"})
+		})
+	}
+}
+
+// DisconnectAll closes every session (app shutdown), including container channels.
 func (m *Manager) DisconnectAll() {
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.sessions))
 	for id := range m.sessions {
 		ids = append(ids, id)
 	}
+	cids := make([]string, 0, len(m.containers))
+	for id := range m.containers {
+		cids = append(cids, id)
+	}
 	m.mu.Unlock()
+	for _, id := range cids {
+		m.disconnect(id, true)
+	}
 	for _, id := range ids {
-		m.Disconnect(id)
+		m.disconnect(id, true)
 	}
 	m.CancelConnects()
 }
@@ -578,17 +663,21 @@ func (m *Manager) wireTransport(s *session, client *ssh.Client, gen int) {
 }
 
 func (m *Manager) startKeepalive(s *session, client *ssh.Client, gen int) {
+	h := &keepaliveHandle{stop: make(chan struct{})}
 	m.mu.Lock()
-	stop := make(chan struct{})
-	s.kaStop = stop
+	old := s.ka
+	s.ka = h
 	m.mu.Unlock()
+	if old != nil {
+		old.once.Do(func() { close(old.stop) })
+	}
 	go func() {
 		ticker := time.NewTicker(keepaliveInterval)
 		defer ticker.Stop()
 		misses := 0
 		for {
 			select {
-			case <-stop:
+			case <-h.stop:
 				return
 			case <-ticker.C:
 				done := make(chan error, 1)
@@ -605,7 +694,7 @@ func (m *Manager) startKeepalive(s *session, client *ssh.Client, gen int) {
 					}
 				case <-time.After(keepaliveInterval):
 					misses++
-				case <-stop:
+				case <-h.stop:
 					return
 				}
 				if misses >= keepaliveMaxMisses {
@@ -618,9 +707,10 @@ func (m *Manager) startKeepalive(s *session, client *ssh.Client, gen int) {
 }
 
 func stopKA(s *session) {
-	if s.kaStop != nil {
-		s.kaOnce.Do(func() { close(s.kaStop) })
-		s.kaStop = nil
+	if s.ka != nil {
+		h := s.ka
+		s.ka = nil
+		h.once.Do(func() { close(h.stop) })
 	}
 }
 
@@ -640,6 +730,12 @@ func (m *Manager) handleClosed(id string, source *ssh.Client, gen int, fromShell
 		return
 	}
 	if s.gen != gen || (s.client != nil && source != nil && s.client != source) {
+		m.mu.Unlock()
+		return
+	}
+	if s.orphaned && fromShell {
+		// Host shell was intentionally ended to keep the transport alive for
+		// container exec channels.
 		m.mu.Unlock()
 		return
 	}
@@ -884,6 +980,10 @@ func (m *Manager) dialClient(ctx context.Context, cfg Config, depth int) (*ssh.C
 	if err != nil {
 		return nil, nil, err
 	}
+	// Overall ready timeout covers dial, jump hops and the SSH handshake/auth
+	// (ssh.ClientConfig.Timeout alone does not bound NewClientConn).
+	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
 
 	var conn net.Conn
 	var jumps []*ssh.Client
@@ -898,42 +998,51 @@ func (m *Manager) dialClient(ctx context.Context, cfg Config, depth int) (*ssh.C
 		if err != nil {
 			return nil, nil, fatal(err.Error())
 		}
-		jumpClient, upstream, err := m.dialClient(ctx, jumpCfg, depth+1)
+		jumpClient, upstream, err := m.dialClient(dialCtx, jumpCfg, depth+1)
 		if err != nil {
 			return nil, nil, err
 		}
 		jumps = append([]*ssh.Client{jumpClient}, upstream...)
-		stream, err := jumpClient.Dial("tcp", addr)
+		stream, err := jumpClient.DialContext(dialCtx, "tcp", addr)
 		if err != nil {
 			closeClients(jumps, nil)
+			if dialCtx.Err() != nil {
+				return nil, nil, errors.New("连接超时或已取消")
+			}
 			return nil, nil, err
 		}
 		conn = stream
 	} else {
 		dialer := &net.Dialer{Timeout: dialTimeout}
-		c, err := dialer.DialContext(ctx, "tcp", addr)
+		c, err := dialer.DialContext(dialCtx, "tcp", addr)
 		if err != nil {
 			return nil, nil, err
 		}
 		conn = c
 	}
 
-	// Cancel closes the socket, which makes ssh.NewClientConn return promptly.
+	// Cancel/timeout closes the socket, which makes ssh.NewClientConn return promptly.
 	stopCancel := make(chan struct{})
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
-		case <-ctx.Done():
+		case <-dialCtx.Done():
 			_ = conn.Close()
 		case <-stopCancel:
 		}
 	}()
 	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cc)
 	close(stopCancel)
+	<-watchDone
 	if err != nil {
 		_ = conn.Close()
 		closeClients(jumps, nil)
 		if ctx.Err() != nil {
 			return nil, nil, errors.New("已取消连接")
+		}
+		if dialCtx.Err() != nil {
+			return nil, nil, errors.New("连接超时：SSH 握手未在 60 秒内完成")
 		}
 		return nil, nil, err
 	}

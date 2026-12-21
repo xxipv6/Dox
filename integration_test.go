@@ -59,7 +59,7 @@ func waitTasksDone(t *testing.T, b *DoxBridge, ids []string) []transferTaskLite 
 func newIntegrationBridge(t *testing.T) *DoxBridge {
 	t.Helper()
 	b := newTestBridge(t)
-	b.eventSink = func(channel string, args ...any) {
+	b.setEventSink(func(channel string, args ...any) {
 		if channel != "ssh:hostKeyVerify" || len(args) == 0 {
 			return
 		}
@@ -70,7 +70,7 @@ func newIntegrationBridge(t *testing.T) *DoxBridge {
 		if rid, ok := payload["requestId"].(string); ok && rid != "" {
 			b.ssh.AnswerHostKey(rid, "trust")
 		}
-	}
+	})
 	return b
 }
 

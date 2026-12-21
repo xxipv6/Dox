@@ -149,13 +149,19 @@ func (m *Manager) EnqueueUpload(sessionID, localPath, remoteDir string) ([]Task,
 	files, err := walkLocalFiles(localPath, func() bool {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		return false
+		return m.gen != gen
 	})
 	if err != nil {
 		return nil, err
 	}
 	created := []Task{}
 	for _, f := range files {
+		m.mu.Lock()
+		stale := m.gen != gen
+		m.mu.Unlock()
+		if stale {
+			break
+		}
 		remotePath := path.Join(rootRemote, toPosixRel(f.Rel))
 		if err := mkdirAllCached(sc, path.Dir(remotePath), createdDirs); err != nil {
 			return created, err
@@ -229,16 +235,33 @@ func (m *Manager) EnqueueDownloadDir(sessionID, remotePath, localDir string) ([]
 	if err := os.MkdirAll(rootLocal, 0o755); err != nil {
 		return nil, err
 	}
+	m.mu.Lock()
+	gen := m.gen
+	m.mu.Unlock()
+	stale := func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.gen != gen
+	}
 	created := []Task{}
 	var walk func(rDir, lDir, relDir string) error
 	walk = func(rDir, lDir, relDir string) error {
+		if stale() {
+			return nil
+		}
 		items, err := sc.ReadDir(rDir)
 		if err != nil {
 			return err
 		}
+		if stale() {
+			return nil
+		}
 		type sub struct{ rChild, lChild, rel string }
 		var subs []sub
 		for _, item := range items {
+			if stale() {
+				break
+			}
 			name := item.Name()
 			if name == "." || name == ".." {
 				continue
@@ -266,6 +289,9 @@ func (m *Manager) EnqueueDownloadDir(sessionID, remotePath, localDir string) ([]
 			}
 		}
 		for _, s := range subs {
+			if stale() {
+				break
+			}
 			if err := walk(s.rChild, s.lChild, s.rel); err != nil {
 				return err
 			}
@@ -581,11 +607,49 @@ func exitStatus(err error) (int, bool) {
 	return 0, false
 }
 
+func (m *Manager) Generation() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.gen
+}
+
+func (m *Manager) IsStale(gen int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.gen != gen
+}
+
+// EnqueueCommandTar queues a directory download whose tar bytes are produced by
+// an arbitrary remote command (e.g. container raw-tar through docker exec).
+func (m *Manager) EnqueueCommandTar(sessionID, localDir, remotePath, display, command string) (*Task, error) {
+	if m.clientFor(sessionID) == nil {
+		return nil, errors.New("会话已断开")
+	}
+	e := m.createTask(sessionID, DirDownload, localDir, remotePath, 0, display, "")
+	localCopy := localDir
+	cmdCopy := command
+	e.run = func(e *entry) error {
+		client := m.clientFor(e.SessionID)
+		if client == nil {
+			return errors.New("会话已断开")
+		}
+		return m.runTarStream(e, client, localCopy, cmdCopy)
+	}
+	m.push(e)
+	t := e.Task
+	return &t, nil
+}
+
 func (m *Manager) tarDownload(e *entry, remotePath, localDir string) error {
 	client := m.clientFor(e.SessionID)
 	if client == nil {
 		return errors.New("会话已断开")
 	}
+	cmd := "tar -cf - -C " + shQuote(path.Dir(remotePath)) + " -- " + shQuote(path.Base(remotePath))
+	return m.runTarStream(e, client, localDir, cmd)
+}
+
+func (m *Manager) runTarStream(e *entry, client *ssh.Client, localDir, cmd string) error {
 	sess, err := client.NewSession()
 	if err != nil {
 		return err
@@ -597,7 +661,6 @@ func (m *Manager) tarDownload(e *entry, remotePath, localDir string) error {
 	}
 	var stderr limitedBuffer
 	sess.Stderr = &stderr
-	cmd := "tar -cf - -C " + shQuote(path.Dir(remotePath)) + " -- " + shQuote(path.Base(remotePath))
 	if err := sess.Start(cmd); err != nil {
 		return err
 	}
@@ -608,7 +671,11 @@ func (m *Manager) tarDownload(e *entry, remotePath, localDir string) error {
 		_ = sess.Close()
 		return errCanceled
 	}
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		return err
+	}
 	tr := tar.NewReader(stdout)
+	copyBuf := make([]byte, 256*1024)
 	var currentPath string
 	var failed error
 	for {
@@ -630,12 +697,16 @@ func (m *Manager) tarDownload(e *entry, remotePath, localDir string) error {
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(dest, 0o755); err != nil {
+			if err := safeMkdirAll(localDir, dest, 0o755); err != nil {
 				failed = err
 			}
 		case tar.TypeReg, tar.TypeRegA:
-			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			if err := safeMkdirAll(localDir, filepath.Dir(dest), 0o755); err != nil {
 				failed = err
+				break
+			}
+			if info, lerr := os.Lstat(dest); lerr == nil && (info.Mode()&os.ModeSymlink != 0 || info.IsDir()) {
+				failed = fmt.Errorf("拒绝经符号链接或目录写入：%s", dest)
 				break
 			}
 			out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(hdr.Mode&0o777))
@@ -644,15 +715,14 @@ func (m *Manager) tarDownload(e *entry, remotePath, localDir string) error {
 				break
 			}
 			currentPath = dest
-			buf := make([]byte, 256*1024)
 			for {
 				if e.cancelRequested.Load() {
 					failed = errCanceled
 					break
 				}
-				n, rerr := tr.Read(buf)
+				n, rerr := tr.Read(copyBuf)
 				if n > 0 {
-					if _, werr := out.Write(buf[:n]); werr != nil {
+					if _, werr := out.Write(copyBuf[:n]); werr != nil {
 						failed = werr
 						break
 					}
@@ -673,10 +743,61 @@ func (m *Manager) tarDownload(e *entry, remotePath, localDir string) error {
 			if failed != nil {
 				_ = os.Remove(dest)
 			}
+		case tar.TypeLink:
+			linkTarget, ok := safeLocalJoin(localDir, hdr.Linkname)
+			if !ok {
+				failed = fmt.Errorf("tar 硬链接目标不合法：%s", hdr.Linkname)
+				break
+			}
+			if err := safeMkdirAll(localDir, filepath.Dir(dest), 0o755); err != nil {
+				failed = err
+				break
+			}
+			if info, lerr := os.Lstat(dest); lerr == nil && (info.Mode()&os.ModeSymlink != 0 || info.IsDir()) {
+				failed = fmt.Errorf("拒绝经符号链接或目录写入：%s", dest)
+				break
+			}
+			src, err := os.Open(linkTarget)
+			if err != nil {
+				failed = fmt.Errorf("tar 硬链接目标缺失：%s (%w)", hdr.Linkname, err)
+				break
+			}
+			out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(hdr.Mode&0o777))
+			if err != nil {
+				_ = src.Close()
+				failed = err
+				break
+			}
+			var copyErr error
+			for {
+				n, rerr := src.Read(copyBuf)
+				if n > 0 {
+					if _, werr := out.Write(copyBuf[:n]); werr != nil {
+						copyErr = werr
+						break
+					}
+				}
+				if rerr == io.EOF {
+					break
+				}
+				if rerr != nil {
+					copyErr = rerr
+					break
+				}
+			}
+			_ = src.Close()
+			closeErr := out.Close()
+			if copyErr == nil {
+				copyErr = closeErr
+			}
+			if copyErr != nil {
+				_ = os.Remove(dest)
+				failed = copyErr
+			}
 		case tar.TypeXGlobalHeader, tar.TypeXHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
 			// metadata handled internally by archive/tar
-		case tar.TypeSymlink, tar.TypeLink:
-			// symlinks and hardlinks are not followed during downloads
+		case tar.TypeSymlink:
+			// symlinks are not followed during downloads
 		}
 		if failed != nil {
 			break
@@ -709,9 +830,43 @@ func (m *Manager) tarDownload(e *entry, remotePath, localDir string) error {
 	return nil
 }
 
+// safeMkdirAll creates dir under root without following pre-existing symlinks.
+func safeMkdirAll(root, dir string, mode os.FileMode) error {
+	rel, err := filepath.Rel(root, dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("目标目录越过下载根：%s", dir)
+	}
+	if rel == "." {
+		return nil
+	}
+	cur := root
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return err
+			}
+			if err := os.Mkdir(cur, mode); err != nil && !os.IsExist(err) {
+				return err
+			}
+			continue
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("下载父目录不是实际目录：%s", cur)
+		}
+	}
+	return nil
+}
+
 func safeLocalJoin(root, name string) (string, bool) {
-	clean := path.Clean(strings.ReplaceAll(name, "\\", "/"))
-	if clean == "." || clean == "/" || strings.HasPrefix(clean, "../") || clean == ".." || strings.HasPrefix(clean, "/") {
+	// Only '/' separates archive entries; a backslash is a legal POSIX filename
+	// char and must not restructure the tree (Windows sanitizeWinName rewrites it).
+	clean := path.Clean(name)
+	if clean == "." || clean == "/" || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
 		return "", false
 	}
 	parts := strings.Split(clean, "/")

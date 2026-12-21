@@ -22,7 +22,7 @@ import (
 //go:embed all:web/dist
 var webAssets embed.FS
 
-//go:embed src/main/local/scripts/dox-profile.ps1 src/main/local/scripts/dox-bashrc.sh src/main/local/scripts/dox-zshrc.zsh src/main/local/scripts/dox-fish.fish
+//go:embed internal/localpty/scripts/dox-profile.ps1 internal/localpty/scripts/dox-bashrc.sh internal/localpty/scripts/dox-zshrc.zsh internal/localpty/scripts/dox-fish.fish
 var integrationScripts embed.FS
 
 // writeIntegrationScripts materialises shell integration scripts into userData,
@@ -43,10 +43,10 @@ func writeIntegrationScripts(dataDir string) localpty.Scripts {
 	ps1 := filepath.Join(dir, "dox-profile.ps1")
 	sh := filepath.Join(dir, "dox-bashrc.sh")
 	fish := filepath.Join(dir, "dox.fish")
-	okPS := write("src/main/local/scripts/dox-profile.ps1", ps1)
-	okSh := write("src/main/local/scripts/dox-bashrc.sh", sh)
-	okZsh := write("src/main/local/scripts/dox-zshrc.zsh", filepath.Join(zdotdir, ".zshrc"))
-	okFish := write("src/main/local/scripts/dox-fish.fish", fish)
+	okPS := write("internal/localpty/scripts/dox-profile.ps1", ps1)
+	okSh := write("internal/localpty/scripts/dox-bashrc.sh", sh)
+	okZsh := write("internal/localpty/scripts/dox-zshrc.zsh", filepath.Join(zdotdir, ".zshrc"))
+	okFish := write("internal/localpty/scripts/dox-fish.fish", fish)
 	passthrough := func(name string) string {
 		return "# Dox：ZDOTDIR 被占用后 zsh 不再自动读 ~/" + name + "，在这里补回\nif [ -f \"$HOME/" + name + "\" ]; then\n  . \"$HOME/" + name + "\"\nfi\n"
 	}
@@ -87,7 +87,7 @@ func backgroundColor(dataDir string) application.RGBA {
 		var s struct {
 			UITheme string `json:"uiTheme"`
 		}
-		if json.Unmarshal(raw, &s) == nil && s.UITheme == "dark" {
+		if json.Unmarshal(raw, &s) == nil && (s.UITheme == "dark" || (s.UITheme == "system" && systemPrefersDark())) {
 			return application.NewRGB(11, 18, 32)
 		}
 	}
@@ -180,7 +180,17 @@ func main() {
 		if files == nil {
 			files = []string{}
 		}
-		bridge.emit("files-dropped", map[string]any{"files": files})
+		payload := map[string]any{"files": files}
+		if d := e.Context().DropTargetDetails(); d != nil {
+			payload["target"] = map[string]any{
+				"x":          d.X,
+				"y":          d.Y,
+				"id":         d.ElementID,
+				"classList":  d.ClassList,
+				"attributes": d.Attributes,
+			}
+		}
+		bridge.emit("files-dropped", payload)
 	})
 
 	bridge.setBootArgs(os.Args[1:])

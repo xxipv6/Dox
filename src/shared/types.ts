@@ -12,6 +12,18 @@ export type SshAuth =
  */
 export const AUTH_DECRYPT_FAILED = '[AUTH_DECRYPT_FAILED]'
 
+/** 系统文件拖入事件（Wails 原生文件拖放；路径由宿主进程从 WebView2 File 对象解析） */
+export interface NativeFileDrop {
+  files: string[]
+  target?: {
+    x: number
+    y: number
+    id?: string
+    classList?: string[]
+    attributes?: Record<string, string>
+  }
+}
+
 /** 完整连接配置：仅用于用户主动提交的临时连接；已保存凭证不得由主进程回传渲染层 */
 export interface SshSessionConfig {
   host: string

@@ -359,7 +359,17 @@ func (b *DoxBridge) sshSFTPCopyWithin(sessionID string, sources []string, destDi
 func (b *DoxBridge) sshSFTPReadText(sessionID, p string, args []json.RawMessage) (string, error) {
 	container, _ := argString(args, 2)
 	if container != "" {
-		// limit check via fs_stat then fs_read (base64 data)
+		// 与本地/远端一致：先探大小，超限直接拒绝，避免大文件把整个 base64
+		// 响应塞进 serve 通道和渲染进程
+		if statRaw, err := b.containerFSCall("fs_stat", sessionID, container, map[string]any{"path": p}); err == nil {
+			var st struct {
+				Size int64 `json:"size"`
+			}
+			if json.Unmarshal(statRaw, &st) == nil && st.Size > maxEditableBytes {
+				return "", fmt.Errorf("文件 %s 超过 %s 上限，无法在内置编辑器中打开。请用「下载」后本地查看。",
+					formatSize(st.Size), formatSize(maxEditableBytes))
+			}
+		}
 		res, err := b.containerFSCall("fs_read", sessionID, container, map[string]any{"path": p})
 		if err != nil {
 			return "", err

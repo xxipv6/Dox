@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 
@@ -19,6 +22,12 @@ import (
 )
 
 var composePathRe = regexp.MustCompile(`^/[^\x00\n\r]+$`)
+
+var containerTargetRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+
+func validContainerTarget(name string) bool {
+	return containerTargetRe.MatchString(name)
+}
 
 type composeSlot struct {
 	mu       sync.Mutex
@@ -98,6 +107,9 @@ func (b *DoxBridge) composeRun(args []json.RawMessage) (string, error) {
 		return "", err
 	}
 	containerName := optString(args, 3)
+	if containerName != "" && !validContainerTarget(containerName) {
+		return "", fmt.Errorf("容器名不合法：%q", containerName)
+	}
 	if !composePathRe.MatchString(filePath) {
 		return "", fmt.Errorf("compose 文件路径不合法：%q", filePath)
 	}
@@ -160,6 +172,7 @@ func (b *DoxBridge) driveCompose(slot *composeSlot, runID, sessionID, containerN
 	}
 	client := b.ssh.Client(sessionID)
 	if client == nil {
+		b.emitComposeData(runID, "\n会话已断开，请先恢复连接\n")
 		return 1, false
 	}
 	return b.streamSSHCmd(slot, runID, client, "/bin/sh -c "+shQuote(script), 10*time.Minute)
@@ -174,9 +187,15 @@ func (b *DoxBridge) composeInContainer(slot *composeSlot, runID, sessionID, cont
 	detectCmd := shellJoinArgv(detectArgv)
 	hasV2 := false
 	if container.IsLocal(sessionID) {
-		cmd := exec.Command(detectArgv[0], detectArgv[1:]...)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cmd := exec.CommandContext(ctx, detectArgv[0], detectArgv[1:]...)
 		procutil.HideWindow(cmd)
+		slot.setCancel(cancel)
 		hasV2 = cmd.Run() == nil
+		cancel()
+		if slot.isCanceled() {
+			return 1, nil
+		}
 	} else {
 		client := b.ssh.Client(sessionID)
 		if client == nil {
@@ -216,7 +235,8 @@ func shellJoinArgv(argv []string) string {
 
 type composeBatcher struct {
 	mu    sync.Mutex
-	buf   strings.Builder
+	buf   bytes.Buffer
+	tail  []byte
 	timer *time.Timer
 	emit  func(string)
 }
@@ -225,38 +245,107 @@ func newComposeBatcher(emit func(string)) *composeBatcher {
 	return &composeBatcher{emit: emit}
 }
 
-func (c *composeBatcher) push(text string) {
-	if text == "" {
-		return
+func utf8LeadNeed(b byte) int {
+	switch {
+	case b >= 0xF0:
+		return 4
+	case b >= 0xE0:
+		return 3
+	case b >= 0xC0:
+		return 2
 	}
+	return 0
+}
+
+// completeUTF8Prefix returns the prefix length that ends on a rune boundary.
+// A trailing partial multi-byte sequence is held back in tail until more bytes
+// arrive, so chunk boundaries never corrupt Chinese text into U+FFFD.
+func completeUTF8Prefix(raw []byte) int {
+	n := len(raw)
+	if n == 0 {
+		return 0
+	}
+	i := n - 1
+	trail := 0
+	for i >= 0 && trail < 4 && raw[i]&0xC0 == 0x80 {
+		i--
+		trail++
+	}
+	if i < 0 {
+		return n
+	}
+	need := utf8LeadNeed(raw[i])
+	if need == 0 {
+		return n
+	}
+	have := n - i
+	if have >= need {
+		return n
+	}
+	return i
+}
+
+func (c *composeBatcher) push(data []byte) {
 	c.mu.Lock()
-	c.buf.WriteString(text)
-	if c.timer == nil {
+	raw := data
+	if len(c.tail) > 0 {
+		raw = append(append([]byte(nil), c.tail...), data...)
+	}
+	cut := completeUTF8Prefix(raw)
+	if cut > 0 {
+		c.buf.Write(raw[:cut])
+	}
+	if cut < len(raw) {
+		c.tail = append(c.tail[:0], raw[cut:]...)
+	} else {
+		c.tail = c.tail[:0]
+	}
+	if c.buf.Len() > 0 && c.timer == nil {
 		c.timer = time.AfterFunc(30*time.Millisecond, c.flush)
 	}
 	c.mu.Unlock()
 }
 
 func (c *composeBatcher) flush() {
+	c.flushWithForce(false)
+}
+
+func (c *composeBatcher) finish() {
+	c.flushWithForce(true)
+}
+
+func (c *composeBatcher) flushWithForce(force bool) {
 	c.mu.Lock()
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil
 	}
+	if force && len(c.tail) > 0 {
+		c.buf.Write(c.tail)
+		c.tail = nil
+	}
 	text := c.buf.String()
 	c.buf.Reset()
+	// If only a partial rune was held back, keep the timer armed for the
+	// remainder rather than dropping it.
+	if !force && len(c.tail) > 0 && c.timer == nil {
+		c.timer = time.AfterFunc(30*time.Millisecond, c.flush)
+	}
 	c.mu.Unlock()
-	if text != "" {
+	if text != "" && utf8.ValidString(text) {
 		c.emit(text)
+	} else if text != "" {
+		c.emit(strings.ToValidUTF8(text, "\ufffd"))
 	}
 }
 
-func pumpCombined(r io.Reader, push func(string)) {
+func pumpCombined(r io.Reader, push func([]byte)) {
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
-			push(string(buf[:n]))
+			// push copies what it keeps synchronously; the read buffer can be reused.
+			push(buf[:n])
 		}
 		if err != nil {
 			return
@@ -297,7 +386,7 @@ func (b *DoxBridge) streamSSHCmd(slot *composeSlot, runID string, client *ssh.Cl
 	waitErr := sess.Wait()
 	timer.Stop()
 	wg.Wait()
-	batcher.flush()
+	batcher.finish()
 	if slot.isCanceled() {
 		return 0, true
 	}
@@ -346,7 +435,7 @@ func (b *DoxBridge) streamLocalCmd(slot *composeSlot, runID, name string, args [
 	waitErr := cmd.Wait()
 	timer.Stop()
 	wg.Wait()
-	batcher.flush()
+	batcher.finish()
 	if slot.isCanceled() {
 		return 0, true
 	}

@@ -166,24 +166,35 @@ func (m *Manager) EnqueueServerCopy(srcSessionID string, paths []string, dstSess
 	created := []Task{}
 	createdDirs := map[string]bool{}
 	var walk func(rPath, rel string) error
-	walk = func(rPath, rel string) error {
+	stale := func() bool {
 		m.mu.Lock()
-		stale := m.gen != gen
-		m.mu.Unlock()
-		if stale {
+		defer m.mu.Unlock()
+		return m.gen != gen
+	}
+	walk = func(rPath, rel string) error {
+		if stale() {
 			return nil
 		}
 		st, err := srcSFTP.Lstat(rPath)
 		if err != nil {
 			return err
 		}
+		if stale() {
+			return nil
+		}
 		if st.Mode()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if !st.IsDir() {
 			dstPath := path.Join(dstDir, rel)
+			if stale() {
+				return nil
+			}
 			if err := mkdirAllCached(dstSFTP, path.Dir(dstPath), createdDirs); err != nil {
 				return err
+			}
+			if stale() {
+				return nil
 			}
 			e := m.createTask(dstSessionID, DirUpload, rPath, dstPath, st.Size(), rel, "")
 			srcID := srcSessionID
@@ -192,14 +203,26 @@ func (m *Manager) EnqueueServerCopy(srcSessionID string, paths []string, dstSess
 			created = append(created, e.Task)
 			return nil
 		}
+		if stale() {
+			return nil
+		}
 		if err := mkdirAllCached(dstSFTP, path.Join(dstDir, rel), createdDirs); err != nil {
 			return err
+		}
+		if stale() {
+			return nil
 		}
 		items, err := srcSFTP.ReadDir(rPath)
 		if err != nil {
 			return err
 		}
+		if stale() {
+			return nil
+		}
 		for _, item := range items {
+			if stale() {
+				break
+			}
 			name := item.Name()
 			if name == "." || name == ".." {
 				continue

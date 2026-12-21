@@ -55,10 +55,12 @@ type DoxBridge struct {
 	se    *search.Manager
 	cm    *composeManager
 	up    *updaterService
+	arch  *archiveHub
 
 	startedAt time.Time
 
 	// eventSink observes emitted events in tests where no Wails app exists.
+	eventMu    sync.RWMutex
 	eventSink  func(channel string, args ...any)
 	runtimeAt  time.Time
 	readyAt    time.Time
@@ -96,6 +98,7 @@ func newBridge(st *store.Dir, sec *secrets.Store, startedAt time.Time, scripts l
 	if b.smokePath == "" {
 		b.smokePath = filepath.Join(os.TempDir(), "dox-desktop-smoke.json")
 	}
+	b.arch = newArchiveHub(b)
 	b.ai = &aiUsageService{st: st, emit: func(snap aiUsageSnapshot) { b.emit("ai:usageUpdate", snap) }}
 	b.ai.start()
 	b.up = newUpdaterService(func(st updaterState) { b.emit("updater:event", st) }, st.Path(""))
@@ -172,10 +175,20 @@ func newBridge(st *store.Dir, sec *secrets.Store, startedAt time.Time, scripts l
 	b.fw = forward.NewManager(forward.Options{
 		GetClient: b.ssh.Client,
 		Emit:      func(rules []forward.Rule) { b.emit("forward:update", rules) },
+		Tunnel:    agentTunnelAdapter{b: b},
 	})
 	b.ssh.SetLifecycleHooks(
-		func(id string) { b.fw.StopBySession(id) },
-		func(id string) { b.fw.RestartBySession(id) },
+		func(id string) {
+			b.se.CancelBySession(id)
+			b.ssh.StopContainersBySession(id)
+			b.ct.ClearSession(id)
+			b.fw.StopBySession(id)
+			b.ag.Invalidate(id)
+		},
+		func(id string) {
+			b.fw.RestartBySession(id)
+			b.ag.Rebuild(id)
+		},
 	)
 	return b
 }
@@ -197,13 +210,22 @@ func (b *DoxBridge) onLocalEvent(channel string, args ...any) {
 	b.emit(channel, args...)
 }
 
+func (b *DoxBridge) setEventSink(fn func(channel string, args ...any)) {
+	b.eventMu.Lock()
+	b.eventSink = fn
+	b.eventMu.Unlock()
+}
+
 // emit pushes a renderer-visible event on the single "dox:event" envelope.
 func (b *DoxBridge) emit(channel string, args ...any) {
 	if args == nil {
 		args = []any{}
 	}
-	if b.eventSink != nil {
-		b.eventSink(channel, args...)
+	b.eventMu.RLock()
+	sink := b.eventSink
+	b.eventMu.RUnlock()
+	if sink != nil {
+		sink(channel, args...)
 	}
 	if b.app == nil {
 		return
@@ -284,7 +306,7 @@ func (b *DoxBridge) flushCli(info json.RawMessage) {
 
 	// Renderer reload/HMR: the old page's local PTYs and watches have no owner anymore.
 	if !firstReady {
-		b.local.CloseAll()
+		b.local.Reset()
 		if b.watch != nil {
 			b.watch.Reset()
 		}
@@ -586,9 +608,13 @@ func (b *DoxBridge) dispatch(method string, args []json.RawMessage) (string, err
 		if err != nil {
 			return "", err
 		}
-		if strings.HasPrefix(id, localpty.LocalIDPrefix) {
+		// container- ids can belong to either the local PTY manager (docker exec
+		// launched locally) or the SSH manager (docker exec over SSH); both ignore
+		// unknown ids, so fan out to whichever owns the session.
+		if strings.HasPrefix(id, localpty.LocalIDPrefix) || strings.HasPrefix(id, "container-") {
 			b.local.Write(id, data)
-		} else if !strings.HasPrefix(id, "container-") {
+		}
+		if !strings.HasPrefix(id, localpty.LocalIDPrefix) {
 			b.ssh.Write(id, data)
 		}
 		return "null", nil
@@ -605,17 +631,19 @@ func (b *DoxBridge) dispatch(method string, args []json.RawMessage) (string, err
 		if err != nil {
 			return "", err
 		}
-		if strings.HasPrefix(id, localpty.LocalIDPrefix) {
+		if strings.HasPrefix(id, localpty.LocalIDPrefix) || strings.HasPrefix(id, "container-") {
 			b.local.Resize(id, cols, rows)
-		} else if !strings.HasPrefix(id, "container-") {
+		}
+		if !strings.HasPrefix(id, localpty.LocalIDPrefix) {
 			b.ssh.Resize(id, cols, rows)
 		}
 		return "null", nil
 	case "disconnect":
 		id, _ := argString(args, 0)
-		if strings.HasPrefix(id, localpty.LocalIDPrefix) {
+		if strings.HasPrefix(id, localpty.LocalIDPrefix) || strings.HasPrefix(id, "container-") {
 			b.local.Close(id)
-		} else if !strings.HasPrefix(id, "container-") {
+		}
+		if !strings.HasPrefix(id, localpty.LocalIDPrefix) {
 			b.ssh.Disconnect(id)
 		}
 		return "null", nil

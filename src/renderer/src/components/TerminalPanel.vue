@@ -9,6 +9,7 @@ import '@xterm/xterm/css/xterm.css'
 import { useSessionStore } from '../stores/sessions'
 import { useEscapeToClose } from '../composables/useEscapeToClose'
 import { isPlainSshId, LOCAL_CONTAINER_TARGET, LOCAL_ID_PREFIX } from '@shared/sessionId'
+import type { NativeFileDrop } from '@shared/types'
 import { useSettingsStore } from '../stores/settings'
 import { useEditorStore } from '../stores/editor'
 import { createZmodemBridge, type ZmodemBridge } from '../zmodem/zmodemService'
@@ -920,25 +921,53 @@ function shellQuote(p: string): string {
   return `'${p.replace(/'/g, `'\\''`)}'`
 }
 
+function handleDroppedPaths(paths: string[]): void {
+  const cleaned = paths.filter(Boolean)
+  if (!cleaned.length) return
+  const t = dropTarget.value
+  if (!t || t.kind === 'unsupported') return
+  if (t.kind === 'local') {
+    // 不补回车 —— 粘路径是输入的一部分，执行与否留给用户
+    window.api.input(props.sessionId, cleaned.map((p) => shellQuote(p)).join(' '))
+    return
+  }
+  const files = cleaned.map((p) => ({
+    path: p,
+    name: p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p,
+    size: 0
+  }))
+  window.api.enqueueDropped(t.sessionId, t.dir, files, t.containerName).catch((err) => {
+    pushToast(`上传启动失败：${errorText(err)}`)
+  })
+}
+
 function onDropFiles(e: DragEvent): void {
   e.preventDefault()
   dropActive.value = false
   dragDepth = 0
+  // Wails：WebView2 的 File 对象没有 path，真实路径经原生 files-dropped 事件到达
+  if (window.api.onFilesDropped) return
   // 从本应用 SFTP 面板拖出的虚拟文件/网页拖拽，getPathForFile 拿不到真实路径
   // （返回空串）—— 不过滤会把空路径送进 fs.stat 炸出一句看不懂的错
-  const files = [...(e.dataTransfer?.files ?? [])]
-    .map((f) => ({ path: window.api.getPathForFile(f), name: f.name, size: f.size }))
-    .filter((f) => f.path)
-  const t = dropTarget.value
-  if (!files.length || !t || t.kind === 'unsupported') return
-  if (t.kind === 'local') {
-    // 不补回车 —— 粘路径是输入的一部分，执行与否留给用户
-    window.api.input(props.sessionId, files.map((f) => shellQuote(f.path)).join(' '))
-    return
-  }
-  window.api.enqueueDropped(t.sessionId, t.dir, files, t.containerName).catch((err) => {
-    pushToast(`上传启动失败：${errorText(err)}`)
-  })
+  handleDroppedPaths(
+    [...(e.dataTransfer?.files ?? [])]
+      .map((f) => window.api.getPathForFile(f))
+      .filter((p) => p)
+  )
+}
+
+let offNativeDrop: (() => void) | null = null
+
+/** Wails 原生拖入：仅在落点属于本终端容器时处理 */
+function onNativeDropFiles(drop: NativeFileDrop): void {
+  if (!drop.files?.length || !container.value) return
+  if (!dropTarget.value || dropTarget.value.kind === 'unsupported') return
+  const t = drop.target
+  const el = t && Number.isFinite(t.x) && Number.isFinite(t.y) ? document.elementFromPoint(t.x, t.y) : null
+  if (!el || !container.value.contains(el)) return
+  dropActive.value = false
+  dragDepth = 0
+  handleDroppedPaths(drop.files)
 }
 
 /** Cmd/Ctrl+滚轮缩放的监听元素（卸载时要摘监听，模板 ref 那时已是 null） */
@@ -1297,6 +1326,7 @@ onMounted(() => {
   }
 
   window.addEventListener('click', closeMenu)
+  offNativeDrop = window.api.onFilesDropped?.(onNativeDropFiles) ?? null
   term.focus()
 })
 
@@ -1315,6 +1345,8 @@ onBeforeUnmount(() => {
     void window.api.agentUnwatchPorts(subscribedTarget.sessionId, subscribedTarget.containerName)
   }
   window.removeEventListener('click', closeMenu)
+  offNativeDrop?.()
+  offNativeDrop = null
   wheelZoomEl?.removeEventListener('wheel', onWheelZoom, { capture: true })
   wheelZoomEl = null
   unsubscribeData?.()
@@ -1382,6 +1414,7 @@ defineExpose({ refit, refitAndFocus })
     <div
       ref="container"
       class="terminal-container"
+      data-file-drop-target
       :style="{ background: settings.currentPreset.theme.background }"
       @contextmenu.prevent="openMenu"
       @dragover="onDragOver"

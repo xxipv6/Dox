@@ -56,7 +56,7 @@ func ParseArgv(argv []string) *Command {
 		if !ok || cwd == "" {
 			return nil
 		}
-		if runtime.GOOS == "win32" {
+		if runtime.GOOS == "windows" {
 			// Batch quoting can leak a trailing quote (see cliCommand.ts).
 			cwd = strings.TrimRight(cwd, "\"")
 			if cwd == "" {

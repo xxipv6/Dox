@@ -6,6 +6,7 @@ package agent
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -45,11 +45,19 @@ type Options struct {
 	LocalRuntime func() string // absolute docker/podman path on this machine
 	ContainerBin func(sessionID string) string
 	GetSFTP      func(sessionID string) (*sftp.Client, error)
+	// StartChannel overrides the SSH/docker transport (tests / injected agent).
+	StartChannel func(sessionID, container string) (io.WriteCloser, io.Reader, func(), error)
 }
 
 type response struct {
 	result json.RawMessage
 	err    error
+}
+
+type connectingChannel struct {
+	done chan struct{}
+	ch   *channel
+	err  error
 }
 
 type channel struct {
@@ -71,29 +79,100 @@ type channel struct {
 type Manager struct {
 	opts Options
 
-	mu        sync.Mutex
-	channels  map[string]*channel
-	cache     map[string]Status
-	portsOwn  map[string]int
-	statsOwn  map[string]int
-	fsDirs    map[string][]string
-	fsActive  map[string]bool
-	holders   map[string]int
-	tombstone map[string]bool
+	mu          sync.Mutex
+	channels    map[string]*channel
+	cache       map[string]Status
+	portsOwn    map[string]int
+	statsOwn    map[string]int
+	fsDirs      map[string][]string
+	fsActive    map[string]bool
+	holders     map[string]int
+	tombstone   map[string]bool
+	uninstalled map[string]bool
+	connecting  map[string]*connectingChannel
+	sessionGen  map[string]int
+
+	tunnelHandlers  map[string]func(map[string]any)
+	archiveHandlers map[string]func(map[string]any)
+	tunnelIntents   map[string]map[string]string
+
+	// startHook overrides startChannel in tests (nil in production).
+	startHook func(sessionID, container string) (*channel, error)
 }
 
 func NewManager(opts Options) *Manager {
 	return &Manager{
-		opts:      opts,
-		channels:  map[string]*channel{},
-		cache:     map[string]Status{},
-		portsOwn:  map[string]int{},
-		statsOwn:  map[string]int{},
-		fsDirs:    map[string][]string{},
-		fsActive:  map[string]bool{},
-		holders:   map[string]int{},
-		tombstone: map[string]bool{},
+		opts:            opts,
+		channels:        map[string]*channel{},
+		cache:           map[string]Status{},
+		portsOwn:        map[string]int{},
+		statsOwn:        map[string]int{},
+		fsDirs:          map[string][]string{},
+		fsActive:        map[string]bool{},
+		holders:         map[string]int{},
+		tombstone:       map[string]bool{},
+		uninstalled:     map[string]bool{},
+		connecting:      map[string]*connectingChannel{},
+		sessionGen:      map[string]int{},
+		tunnelHandlers:  map[string]func(map[string]any){},
+		archiveHandlers: map[string]func(map[string]any){},
+		tunnelIntents:   map[string]map[string]string{},
 	}
+}
+
+// SetTunnelHandler registers/unregisters the consumer of agent tunnel frames
+// for a target (container port forwarding). The handler receives the frame
+// fields or {"closed": true} when the serve channel dies.
+func (m *Manager) SetTunnelHandler(sessionID, container string, cb func(ev map[string]any)) {
+	key := keyOf(sessionID, container)
+	m.mu.Lock()
+	if cb == nil {
+		delete(m.tunnelHandlers, key)
+	} else {
+		m.tunnelHandlers[key] = cb
+	}
+	m.mu.Unlock()
+}
+
+// AddTunnelIntent keeps the serve channel alive while container forward rules
+// are active.
+// SetArchiveHandler registers the consumer of agent archive event frames
+// (directory archive streaming). It receives the event map or {"closed": true}
+// when the serve channel dies.
+func (m *Manager) SetArchiveHandler(sessionID, container string, cb func(ev map[string]any)) {
+	key := keyOf(sessionID, container)
+	m.mu.Lock()
+	if cb == nil {
+		delete(m.archiveHandlers, key)
+	} else {
+		m.archiveHandlers[key] = cb
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) AddTunnelIntent(sessionID, container, ruleID, listenAddr string) {
+	key := keyOf(sessionID, container)
+	m.mu.Lock()
+	if m.tunnelIntents[key] == nil {
+		m.tunnelIntents[key] = map[string]string{}
+	}
+	m.tunnelIntents[key][ruleID] = listenAddr
+	m.mu.Unlock()
+}
+
+// RemoveTunnelIntent drops the tunnel intent and closes the channel once no
+// other subscription remains for the target.
+func (m *Manager) RemoveTunnelIntent(sessionID, container, ruleID string) {
+	key := keyOf(sessionID, container)
+	m.mu.Lock()
+	if set := m.tunnelIntents[key]; set != nil {
+		delete(set, ruleID)
+		if len(set) == 0 {
+			delete(m.tunnelIntents, key)
+		}
+	}
+	m.mu.Unlock()
+	m.maybeClose(key)
 }
 
 func keyOf(sessionID, container string) string { return sessionID + "\x00" + container }
@@ -130,39 +209,74 @@ func (m *Manager) Call(sessionID, container, method string, params any) (json.Ra
 
 func (m *Manager) ensureChannel(sessionID, container string) (*channel, error) {
 	key := keyOf(sessionID, container)
-	m.mu.Lock()
-	if ch, ok := m.channels[key]; ok {
-		select {
-		case <-ch.closedCh:
-			delete(m.channels, key)
-		default:
-			m.mu.Unlock()
-			return ch, nil
+	for {
+		m.mu.Lock()
+		if ch, ok := m.channels[key]; ok {
+			select {
+			case <-ch.closedCh:
+				delete(m.channels, key)
+			default:
+				m.mu.Unlock()
+				return ch, nil
+			}
 		}
-	}
-	if m.tombstone[key] {
+		if m.tombstone[key] {
+			m.mu.Unlock()
+			return nil, errors.New("助手正在卸载")
+		}
+		if m.uninstalled[key] {
+			m.mu.Unlock()
+			return nil, errors.New("助手已卸载，请先重新安装")
+		}
+		if p := m.connecting[key]; p != nil {
+			done := p.done
+			m.mu.Unlock()
+			<-done
+			continue
+		}
+		p := &connectingChannel{done: make(chan struct{})}
+		m.connecting[key] = p
+		gen := m.sessionGen[sessionID]
 		m.mu.Unlock()
-		return nil, errors.New("助手正在卸载")
-	}
-	m.mu.Unlock()
 
-	ch, err := m.startChannel(sessionID, container)
-	if err != nil {
-		return nil, err
-	}
-	m.mu.Lock()
-	if existing, ok := m.channels[key]; ok {
-		select {
-		case <-existing.closedCh:
-		default:
+		start := m.startChannel
+		if m.startHook != nil {
+			start = m.startHook
+		}
+		ch, err := start(sessionID, container)
+		m.mu.Lock()
+		delete(m.connecting, key)
+		p.ch, p.err = ch, err
+		close(p.done)
+		if err == nil && m.sessionGen[sessionID] != gen {
 			m.mu.Unlock()
 			ch.close()
-			return existing, nil
+			return nil, errors.New("会话已断开")
 		}
+		if err == nil {
+			if m.tombstone[key] || m.uninstalled[key] {
+				m.mu.Unlock()
+				ch.close()
+				if m.tombstone[key] {
+					return nil, errors.New("助手正在卸载")
+				}
+				return nil, errors.New("助手已卸载，请先重新安装")
+			}
+			if existing, ok := m.channels[key]; ok {
+				select {
+				case <-existing.closedCh:
+					delete(m.channels, key)
+				default:
+					m.mu.Unlock()
+					ch.close()
+					return existing, nil
+				}
+			}
+			m.channels[key] = ch
+		}
+		m.mu.Unlock()
+		return ch, err
 	}
-	m.channels[key] = ch
-	m.mu.Unlock()
-	return ch, nil
 }
 
 func (m *Manager) startChannel(sessionID, container string) (*channel, error) {
@@ -170,7 +284,13 @@ func (m *Manager) startChannel(sessionID, container string) (*channel, error) {
 	var stdout io.Reader
 	var closeFn func()
 
-	if container == "" {
+	if m.opts.StartChannel != nil {
+		var err error
+		stdin, stdout, closeFn, err = m.opts.StartChannel(sessionID, container)
+		if err != nil {
+			return nil, err
+		}
+	} else if container == "" {
 		if sessionID == LocalTarget {
 			return nil, errors.New("本机宿主不支持 dox-agent")
 		}
@@ -310,6 +430,50 @@ func validContainerName(name string) bool {
 	return true
 }
 
+func shellQuoteAgent(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func parseUninstallReceipt(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var r struct {
+			OK bool `json:"ok"`
+		}
+		if json.Unmarshal([]byte(line), &r) == nil && r.OK {
+			return true
+		}
+	}
+	return false
+}
+
+func unknownUninstall(err error, out string) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error() + " " + out)
+	return strings.Contains(msg, "unknown subcommand: uninstall")
+}
+
+func errorDetail(err error, outputs ...string) string {
+	for _, o := range outputs {
+		o = strings.TrimSpace(o)
+		if o != "" {
+			if i := strings.IndexByte(o, '\n'); i >= 0 {
+				o = o[:i]
+			}
+			return o
+		}
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return "未知错误"
+}
+
 func (c *channel) readLoop(r io.Reader) {
 	defer c.close()
 	br := bufio.NewReaderSize(r, 64*1024)
@@ -391,6 +555,26 @@ func (c *channel) handleEvent(name string, data json.RawMessage) {
 			}
 		}
 		m.emitEvent("agent:fsEvent", c.sessionID, c.container, payload)
+	case "tunnel":
+		var ev map[string]any
+		if len(data) > 0 && json.Unmarshal(data, &ev) == nil {
+			m.mu.Lock()
+			h := m.tunnelHandlers[c.key]
+			m.mu.Unlock()
+			if h != nil {
+				h(ev)
+			}
+		}
+	case "archive":
+		var ev map[string]any
+		if len(data) > 0 && json.Unmarshal(data, &ev) == nil {
+			m.mu.Lock()
+			h := m.archiveHandlers[c.key]
+			m.mu.Unlock()
+			if h != nil {
+				h(ev)
+			}
+		}
 	}
 }
 
@@ -455,10 +639,24 @@ func (c *channel) close() {
 		close(c.closedCh)
 		m := c.m
 		m.mu.Lock()
-		if m.channels[c.key] == c {
+		owned := m.channels[c.key] == c
+		if owned {
 			delete(m.channels, c.key)
 		}
+		tunnelHandler := m.tunnelHandlers[c.key]
+		archiveHandler := m.archiveHandlers[c.key]
 		m.mu.Unlock()
+		// A stale channel that lost ownership of the key must not tear down the
+		// tunnel handler or emit agent_closed for the replacement channel.
+		if !owned {
+			return
+		}
+		if tunnelHandler != nil {
+			tunnelHandler(map[string]any{"closed": true})
+		}
+		if archiveHandler != nil {
+			archiveHandler(map[string]any{"closed": true})
+		}
 		for _, ev := range []string{"agent:ports", "agent:stats", "agent:fsEvent"} {
 			m.emitEvent(ev, c.sessionID, c.container, map[string]any{"event": "agent_closed"})
 		}
@@ -470,22 +668,23 @@ func (m *Manager) StopChannel(sessionID, container string) {
 	key := keyOf(sessionID, container)
 	m.mu.Lock()
 	ch := m.channels[key]
-	delete(m.channels, key)
 	m.mu.Unlock()
 	if ch != nil {
+		// close() removes the channel only while it is still the map owner and
+		// emits agent_closed once; concurrent callers become no-ops.
 		ch.close()
 	}
 }
 
 // ---- subscriptions ----
 
+func (m *Manager) hasIntentLocked(key string) bool {
+	return m.portsOwn[key] > 0 || m.statsOwn[key] > 0 || m.holders[key] > 0 || len(m.tunnelIntents[key]) > 0 || m.fsActive[key]
+}
+
 func (m *Manager) maybeClose(key string) {
 	m.mu.Lock()
-	total := m.portsOwn[key] + m.statsOwn[key] + m.holders[key]
-	if m.fsActive[key] {
-		total++
-	}
-	if total > 0 {
+	if m.hasIntentLocked(key) {
 		m.mu.Unlock()
 		return
 	}
@@ -497,22 +696,32 @@ func (m *Manager) maybeClose(key string) {
 	}
 }
 
+// WatchPorts is idempotent per target: a retry after a dead channel only
+// re-subscribes on the new channel instead of leaking an extra owner count.
 func (m *Manager) WatchPorts(sessionID, container string) error {
 	key := keyOf(sessionID, container)
 	m.mu.Lock()
-	m.portsOwn[key]++
+	first := m.portsOwn[key] == 0
+	if first {
+		m.portsOwn[key] = 1
+	}
 	m.mu.Unlock()
 	if _, err := m.Call(sessionID, container, "watch_ports", map[string]any{"interval_ms": 3000}); err != nil {
-		m.mu.Lock()
-		if m.portsOwn[key] > 0 {
-			m.portsOwn[key]--
-		}
-		zero := m.portsOwn[key] == 0 && m.statsOwn[key] == 0 && m.holders[key] == 0 && !m.fsActive[key]
-		m.mu.Unlock()
-		if zero {
+		if first {
+			m.mu.Lock()
+			if m.portsOwn[key] == 1 {
+				delete(m.portsOwn, key)
+			}
+			m.mu.Unlock()
 			m.maybeClose(key)
 		}
 		return err
+	}
+	m.mu.Lock()
+	active := m.portsOwn[key] > 0
+	m.mu.Unlock()
+	if !active {
+		m.maybeClose(key)
 	}
 	return nil
 }
@@ -520,9 +729,7 @@ func (m *Manager) WatchPorts(sessionID, container string) error {
 func (m *Manager) UnwatchPorts(sessionID, container string) {
 	key := keyOf(sessionID, container)
 	m.mu.Lock()
-	if m.portsOwn[key] > 0 {
-		m.portsOwn[key]--
-	}
+	delete(m.portsOwn, key)
 	m.mu.Unlock()
 	m.maybeClose(key)
 }
@@ -530,19 +737,27 @@ func (m *Manager) UnwatchPorts(sessionID, container string) {
 func (m *Manager) WatchStats(sessionID, container string) error {
 	key := keyOf(sessionID, container)
 	m.mu.Lock()
-	m.statsOwn[key]++
+	first := m.statsOwn[key] == 0
+	if first {
+		m.statsOwn[key] = 1
+	}
 	m.mu.Unlock()
 	if _, err := m.Call(sessionID, container, "watch_stats", map[string]any{"interval_ms": 3000}); err != nil {
-		m.mu.Lock()
-		if m.statsOwn[key] > 0 {
-			m.statsOwn[key]--
-		}
-		zero := m.portsOwn[key] == 0 && m.statsOwn[key] == 0 && m.holders[key] == 0 && !m.fsActive[key]
-		m.mu.Unlock()
-		if zero {
+		if first {
+			m.mu.Lock()
+			if m.statsOwn[key] == 1 {
+				delete(m.statsOwn, key)
+			}
+			m.mu.Unlock()
 			m.maybeClose(key)
 		}
 		return err
+	}
+	m.mu.Lock()
+	active := m.statsOwn[key] > 0
+	m.mu.Unlock()
+	if !active {
+		m.maybeClose(key)
 	}
 	return nil
 }
@@ -550,9 +765,7 @@ func (m *Manager) WatchStats(sessionID, container string) error {
 func (m *Manager) UnwatchStats(sessionID, container string) {
 	key := keyOf(sessionID, container)
 	m.mu.Lock()
-	if m.statsOwn[key] > 0 {
-		m.statsOwn[key]--
-	}
+	delete(m.statsOwn, key)
 	m.mu.Unlock()
 	m.maybeClose(key)
 }
@@ -568,10 +781,23 @@ func (m *Manager) WatchFs(sessionID, container string, dirs []string) error {
 		m.mu.Lock()
 		m.fsActive[key] = was
 		m.mu.Unlock()
-		m.maybeClose(key)
+		if !was {
+			m.maybeClose(key)
+		}
 		return err
 	}
-	if len(dirs) == 0 {
+	m.mu.Lock()
+	stillActive := m.fsActive[key]
+	ch := m.channels[key]
+	m.mu.Unlock()
+	if !stillActive && ch != nil {
+		select {
+		case <-ch.closedCh:
+		default:
+			_, _ = ch.call("fs_watch", map[string]any{"dirs": []string{}})
+		}
+	}
+	if len(dirs) == 0 || !stillActive {
 		m.maybeClose(key)
 	}
 	return nil
@@ -582,7 +808,7 @@ func (m *Manager) UnwatchFs(sessionID, container string) {
 	m.mu.Lock()
 	delete(m.fsDirs, key)
 	was := m.fsActive[key]
-	m.fsActive[key] = false
+	delete(m.fsActive, key)
 	ch := m.channels[key]
 	m.mu.Unlock()
 	if was && ch != nil {
@@ -598,15 +824,27 @@ func (m *Manager) UnwatchFs(sessionID, container string) {
 func (m *Manager) Hold(sessionID, container string) error {
 	key := keyOf(sessionID, container)
 	m.mu.Lock()
-	m.holders[key]++
+	first := m.holders[key] == 0
+	if first {
+		m.holders[key] = 1
+	}
 	m.mu.Unlock()
 	if _, err := m.ensureChannel(sessionID, container); err != nil {
-		m.mu.Lock()
-		if m.holders[key] > 0 {
-			m.holders[key]--
+		if first {
+			m.mu.Lock()
+			if m.holders[key] == 1 {
+				delete(m.holders, key)
+			}
+			m.mu.Unlock()
+			m.maybeClose(key)
 		}
-		m.mu.Unlock()
 		return err
+	}
+	m.mu.Lock()
+	active := m.holders[key] > 0
+	m.mu.Unlock()
+	if !active {
+		m.maybeClose(key)
 	}
 	return nil
 }
@@ -614,11 +852,117 @@ func (m *Manager) Hold(sessionID, container string) error {
 func (m *Manager) Release(sessionID, container string) {
 	key := keyOf(sessionID, container)
 	m.mu.Lock()
-	if m.holders[key] > 0 {
-		m.holders[key]--
-	}
+	delete(m.holders, key)
 	m.mu.Unlock()
 	m.maybeClose(key)
+}
+
+// Invalidate closes every serve channel for sessionID and marks in-flight
+// channel starts as stale. Subscription intents are kept so Rebuild can
+// restore watches after the SSH session reconnects.
+func (m *Manager) Invalidate(sessionID string) {
+	prefix := sessionID + "\x00"
+	m.mu.Lock()
+	m.sessionGen[sessionID]++
+	var chs []*channel
+	for key, ch := range m.channels {
+		if strings.HasPrefix(key, prefix) {
+			chs = append(chs, ch)
+		}
+	}
+	for key := range m.cache {
+		if strings.HasPrefix(key, prefix) {
+			delete(m.cache, key)
+		}
+	}
+	m.mu.Unlock()
+	for _, ch := range chs {
+		ch.close()
+	}
+}
+
+// Rebuild reconnects serve channels for sessionID and re-sends active watch
+// subscriptions (ports, stats, fs) after an SSH reconnect.
+func (m *Manager) Rebuild(sessionID string) {
+	prefix := sessionID + "\x00"
+	type targetIntent struct {
+		container string
+		ports     bool
+		stats     bool
+		fs        bool
+		dirs      []string
+		hold      bool
+	}
+	items := map[string]*targetIntent{}
+	get := func(key string) *targetIntent {
+		container := strings.TrimPrefix(key, prefix)
+		it := items[container]
+		if it == nil {
+			it = &targetIntent{container: container}
+			items[container] = it
+		}
+		return it
+	}
+	m.mu.Lock()
+	for key := range m.portsOwn {
+		if strings.HasPrefix(key, prefix) {
+			get(key).ports = true
+		}
+	}
+	for key := range m.statsOwn {
+		if strings.HasPrefix(key, prefix) {
+			get(key).stats = true
+		}
+	}
+	for key := range m.holders {
+		if strings.HasPrefix(key, prefix) {
+			get(key).hold = true
+		}
+	}
+	for key, active := range m.fsActive {
+		if active && strings.HasPrefix(key, prefix) {
+			it := get(key)
+			it.fs = true
+			it.dirs = append([]string(nil), m.fsDirs[key]...)
+		}
+	}
+	for key := range m.tunnelIntents {
+		if strings.HasPrefix(key, prefix) {
+			get(key)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, it := range items {
+		ch, err := m.ensureChannel(sessionID, it.container)
+		if err != nil {
+			m.emitEvent("agent:ports", sessionID, it.container, map[string]any{"event": "agent_closed"})
+			m.emitEvent("agent:stats", sessionID, it.container, map[string]any{"event": "agent_closed"})
+			m.emitEvent("agent:fsEvent", sessionID, it.container, map[string]any{"event": "agent_closed"})
+			continue
+		}
+		failed := false
+		if it.ports {
+			if _, err := ch.call("watch_ports", map[string]any{"interval_ms": 3000}); err != nil {
+				failed = true
+			}
+		}
+		if it.stats {
+			if _, err := ch.call("watch_stats", map[string]any{"interval_ms": 3000}); err != nil {
+				failed = true
+			}
+		}
+		if it.fs {
+			if _, err := ch.call("fs_watch", map[string]any{"dirs": it.dirs}); err != nil {
+				failed = true
+			}
+		}
+		if failed {
+			m.emitEvent("agent:ports", sessionID, it.container, map[string]any{"event": "agent_closed"})
+			m.emitEvent("agent:stats", sessionID, it.container, map[string]any{"event": "agent_closed"})
+			m.emitEvent("agent:fsEvent", sessionID, it.container, map[string]any{"event": "agent_closed"})
+		}
+	}
 }
 
 func (m *Manager) Close() {
@@ -675,17 +1019,40 @@ func (m *Manager) containerRuntimeBinary(sessionID string) string {
 	return ""
 }
 
-func (m *Manager) runLocalCapture(bin string, args ...string) (string, string, error) {
-	cmd := exec.Command(bin, args...)
+func (m *Manager) runLocalCaptureTimeout(timeout time.Duration, bin string, args ...string) (string, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
 	procutil.HideWindow(cmd)
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
 	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return out.String(), errb.String(), fmt.Errorf("本地命令超时（%s）", timeout)
+	}
+	return out.String(), errb.String(), err
+}
+
+func (m *Manager) runLocalCapture(bin string, args ...string) (string, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	procutil.HideWindow(cmd)
+	var out, errb bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return out.String(), errb.String(), fmt.Errorf("本地命令超时（15s）")
+	}
 	return out.String(), errb.String(), err
 }
 
 func (m *Manager) Status(sessionID, container string, fresh bool) Status {
+	if container != "" && !validContainerName(container) {
+		return Status{Installed: false}
+	}
 	key := keyOf(sessionID, container)
 	if !fresh {
 		m.mu.Lock()
@@ -713,7 +1080,7 @@ func (m *Manager) Status(sessionID, container string, fresh bool) Status {
 				if client == nil {
 					return Status{}, errors.New("会话已断开")
 				}
-				cmd := bin + " exec " + container + " " + CtrBin + " version 2>/dev/null || echo NOAGENT"
+				cmd := shellQuoteAgent(bin) + " exec " + shellQuoteAgent(container) + " " + shellQuoteAgent(CtrBin) + " version 2>/dev/null || echo NOAGENT"
 				res, err := sshsvc.RunCapture(client, cmd, 10*time.Second, 1<<20)
 				if err != nil {
 					return Status{}, err
@@ -767,11 +1134,15 @@ func (m *Manager) runtimeInfo(sessionID string) (string, error) {
 		if bin == "" {
 			return "", errors.New("no runtime")
 		}
-		out, _, err := m.runLocalCapture(bin, "info")
+		out, errb, err := m.runLocalCaptureTimeout(15*time.Second, bin, "info")
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("%s", errorDetail(err, errb))
 		}
-		return parseInfoPlatform(out), nil
+		platform := parseInfoPlatform(out)
+		if platform == "" {
+			return "", errors.New("无法解析容器运行时的平台信息")
+		}
+		return platform, nil
 	}
 	client := m.clientFor(sessionID)
 	if client == nil {
@@ -781,11 +1152,15 @@ func (m *Manager) runtimeInfo(sessionID string) (string, error) {
 	if bin == "" {
 		return "", errors.New("no runtime")
 	}
-	res, err := sshsvc.RunCapture(client, bin+" info", 10*time.Second, 1<<20)
+	res, err := sshsvc.RunCapture(client, shellQuoteAgent(bin)+" info", 10*time.Second, 1<<20)
 	if err != nil {
 		return "", err
 	}
-	return parseInfoPlatform(res.Stdout), nil
+	platform := parseInfoPlatform(res.Stdout)
+	if platform == "" {
+		return "", errors.New("无法解析容器运行时的平台信息")
+	}
+	return platform, nil
 }
 
 func parseInfoPlatform(out string) string {
@@ -798,40 +1173,56 @@ func parseInfoPlatform(out string) string {
 			arch = strings.TrimSpace(strings.TrimPrefix(l, "Architecture:"))
 		}
 	}
-	if osName == "" {
-		osName = "linux"
-	}
-	if arch == "" {
-		arch = runtime.GOARCH
+	if osName == "" || arch == "" {
+		return ""
 	}
 	return osName + " " + arch
 }
 
 func (m *Manager) Install(sessionID, container string) (Status, error) {
 	key := keyOf(sessionID, container)
-	var arch string
+	if container != "" && !validContainerName(container) {
+		return Status{}, fmt.Errorf("容器名不合法：%q", container)
+	}
+	if container == "" && sessionID == LocalTarget {
+		return Status{}, errors.New("本机宿主不支持 dox-agent")
+	}
+	var platformOS, arch string
 	if container != "" {
 		info, err := m.runtimeInfo(sessionID)
 		if err != nil {
 			return Status{}, fmt.Errorf("探测目标平台失败: %w", err)
 		}
 		fields := strings.Fields(info)
-		if len(fields) > 1 {
-			arch = archFromUname(fields[1])
+		if len(fields) < 2 {
+			return Status{}, fmt.Errorf("无法解析目标平台信息：%s", info)
+		}
+		platformOS = strings.ToLower(fields[0])
+		arch = archFromUname(fields[1])
+		if arch == "" {
+			arch = fields[1]
 		}
 	} else {
 		client := m.clientFor(sessionID)
 		if client == nil {
 			return Status{}, errors.New("会话已断开")
 		}
-		res, err := sshsvc.RunCapture(client, "uname -m", 5*time.Second, 1<<20)
+		res, err := sshsvc.RunCapture(client, "uname -sm", 5*time.Second, 1<<20)
 		if err != nil {
 			return Status{}, err
 		}
-		arch = archFromUname(res.Stdout)
+		fields := strings.Fields(res.Stdout)
+		if len(fields) < 2 {
+			return Status{}, fmt.Errorf("无法解析远端平台信息：%s", strings.TrimSpace(res.Stdout))
+		}
+		platformOS = strings.ToLower(fields[0])
+		arch = archFromUname(fields[1])
+		if arch == "" {
+			arch = fields[1]
+		}
 	}
-	if arch == "" {
-		arch = runtime.GOARCH
+	if platformOS != "linux" {
+		return Status{}, fmt.Errorf("目标平台 %s 不支持：dox-agent 目前仅支持 Linux", platformOS)
 	}
 	binData, ok := m.opts.Assets[arch]
 	if !ok || len(binData) == 0 {
@@ -865,7 +1256,8 @@ func (m *Manager) Install(sessionID, container string) (Status, error) {
 		if err := f.Close(); err != nil {
 			return Status{}, err
 		}
-		cmd := fmt.Sprintf(`/bin/sh -c 'chmod 755 %s && mv %s ~/.dox/dox-agent'`, tmpPath, tmpPath)
+		script := "chmod 755 -- " + shellQuoteAgent(tmpPath) + " && mv -- " + shellQuoteAgent(tmpPath) + " \"$HOME/.dox/dox-agent\""
+		cmd := "/bin/sh -c " + shellQuoteAgent(script)
 		if _, err := sshsvc.RunCapture(client, cmd, 10*time.Second, 1<<20); err != nil {
 			return Status{}, err
 		}
@@ -881,6 +1273,12 @@ func (m *Manager) Install(sessionID, container string) (Status, error) {
 		tmpPath := tmp.Name()
 		defer os.Remove(tmpPath)
 		if _, err := tmp.Write(binData); err != nil {
+			_ = tmp.Close()
+			return Status{}, err
+		}
+		// Default CreateTemp mode is 0600, and docker cp preserves it into
+		// distroless images where chmod cannot be fixed afterwards.
+		if err := tmp.Chmod(0o755); err != nil {
 			_ = tmp.Close()
 			return Status{}, err
 		}
@@ -922,7 +1320,10 @@ func (m *Manager) Install(sessionID, container string) (Status, error) {
 		if err := f.Close(); err != nil {
 			return Status{}, err
 		}
-		cmd := fmt.Sprintf(`/bin/sh -c 'chmod 755 %s && %s cp %s %s:%s; rc=$?; rm -f %s; exit $rc'`, tmpPath, bin, tmpPath, container, CtrBin, tmpPath)
+		script := "chmod 755 -- " + shellQuoteAgent(tmpPath) + " && " + shellQuoteAgent(bin) +
+			" cp -- " + shellQuoteAgent(tmpPath) + " " + shellQuoteAgent(container+":"+CtrBin) +
+			"; rc=$?; rm -f -- " + shellQuoteAgent(tmpPath) + "; exit $rc"
+		cmd := "/bin/sh -c " + shellQuoteAgent(script)
 		if _, err := sshsvc.RunCapture(client, cmd, 60*time.Second, 1<<20); err != nil {
 			return Status{}, err
 		}
@@ -930,6 +1331,7 @@ func (m *Manager) Install(sessionID, container string) (Status, error) {
 	m.StopChannel(sessionID, container)
 	m.mu.Lock()
 	delete(m.cache, key)
+	delete(m.uninstalled, key)
 	m.mu.Unlock()
 	st := m.Status(sessionID, container, true)
 	if !st.Installed {
@@ -938,39 +1340,124 @@ func (m *Manager) Install(sessionID, container string) (Status, error) {
 	return st, nil
 }
 
+func (m *Manager) closeForUninstall(sessionID, container string) {
+	key := keyOf(sessionID, container)
+	for {
+		m.mu.Lock()
+		p := m.connecting[key]
+		m.mu.Unlock()
+		if p == nil {
+			break
+		}
+		<-p.done
+	}
+	m.StopChannel(sessionID, container)
+	m.mu.Lock()
+	delete(m.portsOwn, key)
+	delete(m.statsOwn, key)
+	delete(m.fsDirs, key)
+	delete(m.fsActive, key)
+	delete(m.holders, key)
+	delete(m.tunnelHandlers, key)
+	delete(m.archiveHandlers, key)
+	delete(m.tunnelIntents, key)
+	delete(m.cache, key)
+	m.mu.Unlock()
+}
+
 func (m *Manager) Uninstall(sessionID, container string) (Status, error) {
+	if container != "" && !validContainerName(container) {
+		return Status{Installed: false}, fmt.Errorf("容器名不合法：%q", container)
+	}
+	if container == "" && sessionID == LocalTarget {
+		return Status{Installed: false}, errors.New("本机宿主不支持 dox-agent")
+	}
 	key := keyOf(sessionID, container)
 	m.mu.Lock()
 	m.tombstone[key] = true
 	m.mu.Unlock()
-	m.StopChannel(sessionID, container)
+	m.closeForUninstall(sessionID, container)
+	succeeded := false
 	defer func() {
 		m.mu.Lock()
 		delete(m.tombstone, key)
 		delete(m.cache, key)
+		if succeeded {
+			m.uninstalled[key] = true
+		}
 		m.mu.Unlock()
 	}()
+
+	wrapErr := func(err error) error {
+		return fmt.Errorf("卸载助手失败: %s", errorDetail(err))
+	}
+
 	if container == "" {
 		client := m.clientFor(sessionID)
-		if client != nil {
-			_, _ = sshsvc.RunCapture(client, `/bin/sh -c '~/.dox/dox-agent stop >/dev/null 2>&1 || true; rm -f ~/.dox/dox-agent ~/.dox/dox-agent.tmp'`, 10*time.Second, 1<<20)
+		if client == nil {
+			return Status{Installed: false}, errors.New("会话已断开")
 		}
-	} else if sessionID == LocalTarget {
-		bin := m.containerRuntimeBinary(sessionID)
-		if bin == "" {
-			return Status{Installed: false}, errors.New("本机未找到容器运行时")
-		}
-		_, _, _ = m.runLocalCapture(bin, "exec", container, CtrBin, "uninstall")
-		_, _, _ = m.runLocalCapture(bin, "exec", container, "rm", "-f", CtrBin)
-	} else {
-		client := m.clientFor(sessionID)
-		if client != nil {
-			bin := m.containerRuntimeBinary(sessionID)
-			if bin != "" {
-				_, _ = sshsvc.RunCapture(client, fmt.Sprintf(`/bin/sh -c '%s exec %s %s uninstall 2>/dev/null || true; %s exec %s rm -f %s 2>/dev/null || true'`, bin, container, CtrBin, bin, container, CtrBin), 10*time.Second, 1<<20)
+		script := "\"$HOME/.dox/dox-agent\" uninstall"
+		res, err := sshsvc.RunCapture(client, "/bin/sh -c "+shellQuoteAgent(script), 15*time.Second, 1<<20)
+		if err != nil {
+			if !unknownUninstall(err, res.Stderr+res.Stdout) {
+				return Status{Installed: false}, fmt.Errorf("卸载助手失败: %s", errorDetail(err, res.Stderr, res.Stdout))
 			}
+		} else if !parseUninstallReceipt(res.Stdout) {
+			return Status{Installed: false}, fmt.Errorf("卸载助手失败: 未收到卸载确认 (%s)", errorDetail(nil, res.Stdout, res.Stderr))
 		}
+		if _, err := sshsvc.RunCapture(client, `/bin/sh -c 'rm -rf -- "$HOME/.dox"'`, 15*time.Second, 1<<20); err != nil {
+			return Status{Installed: false}, wrapErr(err)
+		}
+		succeeded = true
+		return Status{Installed: false}, nil
 	}
+
+	bin := m.containerRuntimeBinary(sessionID)
+	if bin == "" {
+		return Status{Installed: false}, errors.New("本机未找到容器运行时")
+	}
+	if sessionID == LocalTarget {
+		out, errb, err := m.runLocalCapture(bin, "exec", container, CtrBin, "uninstall")
+		if err == nil {
+			if !parseUninstallReceipt(out) {
+				return Status{Installed: false}, fmt.Errorf("卸载助手失败: 未收到卸载确认 (%s)", errorDetail(nil, out, errb))
+			}
+		} else if unknownUninstall(err, out+" "+errb) {
+			_, errb2, err2 := m.runLocalCapture(bin, "exec", container, "rm", "-f", "--", CtrBin)
+			if err2 != nil {
+				return Status{Installed: false}, wrapErr(fmt.Errorf("%s", errorDetail(err2, errb2)))
+			}
+		} else {
+			return Status{Installed: false}, fmt.Errorf("卸载助手失败: %s", errorDetail(err, errb, out))
+		}
+		succeeded = true
+		return Status{Installed: false}, nil
+	}
+
+	client := m.clientFor(sessionID)
+	if client == nil {
+		return Status{Installed: false}, errors.New("会话已断开")
+	}
+	run := func(inner string) (sshsvc.ExecResult, error) {
+		cmd := "/bin/sh -c " + shellQuoteAgent(inner)
+		return sshsvc.RunCapture(client, cmd, 20*time.Second, 1<<20)
+	}
+	execPrefix := shellQuoteAgent(bin) + " exec " + shellQuoteAgent(container) + " "
+	res, err := run(execPrefix + shellQuoteAgent(CtrBin) + " uninstall")
+	if err == nil {
+		if !parseUninstallReceipt(res.Stdout) {
+			return Status{Installed: false}, fmt.Errorf("卸载助手失败: 未收到卸载确认 (%s)", errorDetail(nil, res.Stdout, res.Stderr))
+		}
+	} else if unknownUninstall(err, res.Stderr+res.Stdout) {
+		fallback, ferr := run(execPrefix + "rm -f -- " + shellQuoteAgent(CtrBin))
+		if ferr != nil {
+			return Status{Installed: false}, wrapErr(fmt.Errorf("%s", errorDetail(ferr, fallback.Stderr, fallback.Stdout)))
+		}
+	} else {
+		return Status{Installed: false}, fmt.Errorf("卸载助手失败: %s", errorDetail(err, res.Stderr, res.Stdout))
+	}
+	succeeded = true
 	return Status{Installed: false}, nil
 }
 
