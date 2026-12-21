@@ -228,6 +228,8 @@ jobs:
           test -d "$mnt/dox.app"
           test -L "$mnt/Applications"
           test -f "$mnt/dox.app/Contents/Resources/icons.icns"
+          test ! -e "$mnt/dox.app/Contents/Resources/Assets.car"
+          ! plutil -extract CFBundleIconName xml1 -o - "$mnt/dox.app/Contents/Info.plist" >/dev/null 2>&1
           binary_arch=$(lipo -archs "$mnt/dox.app/Contents/MacOS/dox")
           echo "$dmg binary arch: $binary_arch"
           echo "$binary_arch" | grep -q "arm64"
