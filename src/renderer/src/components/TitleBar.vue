@@ -101,9 +101,9 @@ onUnmounted(() => off?.())
   position: relative;
   z-index: calc(var(--z-pill) + 1);
 }
-/* macOS：给系统红绿灯让位（它们在左上角，约 70px 宽） */
+/* macOS：给系统红绿灯让位（hiddenInset 带 toolbar 时三枚按钮总宽约 80px，留到 92px） */
 .title-bar.mac {
-  padding-left: 78px;
+  padding-left: 92px;
 }
 .tb-brand {
   display: flex;
