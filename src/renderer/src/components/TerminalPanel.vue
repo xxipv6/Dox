@@ -17,6 +17,7 @@ import { detectListenPorts } from '../utils/portSuggest'
 import { rememberTermSize } from '../utils/termSize'
 import { cdArgOf, createCwdTracker, resolveCdTarget } from '../utils/cwdFollow'
 import { OutputHighlighter } from '../utils/outputHighlight'
+import { attachTerminalInputFallback } from '../utils/terminalInputFallback'
 import { errorText } from '../utils/errors'
 import { pushToast } from '../stores/toast'
 import Icon from './Icon.vue'
@@ -78,6 +79,7 @@ let unsubscribeStatus: (() => void) | null = null
 let resizeObserver: ResizeObserver | null = null
 let zmodem: ZmodemBridge | null = null
 let highlighter: OutputHighlighter | null = null
+let disposeInputFallback: (() => void) | null = null
 /** 卸载后禁止再往已销毁的终端写入（ZMODEM 看门狗可能在卸载后触发） */
 let disposed = false
 
@@ -1296,10 +1298,22 @@ onMounted(() => {
     }
   })
   // 键盘输入 → 远端；ZMODEM 会话期间屏蔽输入（Esc 中断由上面的 key handler 处理）
-  term.onData((data) => {
+  const deliverKeyboardInput = (data: string): void => {
     if (zmodem?.isActive()) return
     store.sendInput(props.sessionId, data)
     if (!cwdFromIntegration) trackInput(data)
+  }
+  // macOS 拼音等输入法接管 ? / @ 等按键时，xterm 可能把 229 差值或 input 事件丢掉（详见模块注释）。
+  // 这里只补发 xterm 实际没发出的插入文本，正常按键经 recordXtermData 对账后不会双发。
+  const inputFallback = attachTerminalInputFallback({
+    container: container.value!,
+    terminal: term,
+    deliver: deliverKeyboardInput
+  })
+  disposeInputFallback = inputFallback.dispose
+  term.onData((data) => {
+    inputFallback.recordXtermData(data)
+    deliverKeyboardInput(data)
   })
 
   resizeObserver = new ResizeObserver(() => safeFit())
@@ -1352,6 +1366,8 @@ onBeforeUnmount(() => {
   unsubscribeData?.()
   unsubscribeStatus?.()
   resizeObserver?.disconnect()
+  disposeInputFallback?.()
+  disposeInputFallback = null
   term?.dispose()
   // 面板没了，链上的期望值也一起丢掉（会话若还在，store 里的确认值仍然有效）
   cwdTracker.forget(props.sessionId)
