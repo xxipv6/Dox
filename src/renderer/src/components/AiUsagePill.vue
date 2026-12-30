@@ -49,8 +49,19 @@ function headText(a: AiUsageResult): string {
   }
   const parts: string[] = []
   if (a.fiveHourUsed !== undefined) parts.push(`5h:${Math.round(a.fiveHourUsed)}%`)
-  if (a.weeklyUsed !== undefined) parts.push(`7d:${Math.round(a.weeklyUsed)}%`)
+  if (periodUsed(a) !== undefined) parts.push(`${periodLabel(a)}:${Math.round(periodUsed(a)!)}%`)
   return parts.length ? parts.join(' ') : '—'
+}
+
+/** 第二档窗口：Kimi 月额度（monthlyUsed），GLM / 旧版 Kimi 周额度（weeklyUsed） */
+function periodUsed(a: AiUsageResult): number | undefined {
+  return a.monthlyUsed ?? a.weeklyUsed
+}
+function periodLabel(a: AiUsageResult): string {
+  return a.monthlyUsed !== undefined ? '编程' : '7d'
+}
+function periodText(a: AiUsageResult): string {
+  return a.monthlyUsed !== undefined ? '编程月' : '每周'
 }
 
 /** 用量档位：驱动颜色（已用 ≥70% 警示，≥90% 危险） */
@@ -129,8 +140,8 @@ useEscapeToClose(
           <span class="ai-window" :class="windowLevel(a.fiveHourUsed)">
             <span class="ai-window-label">5h</span>{{ a.fiveHourUsed === undefined ? '—' : `${Math.round(a.fiveHourUsed)}%` }}
           </span>
-          <span class="ai-window" :class="windowLevel(a.weeklyUsed)">
-            <span class="ai-window-label">7d</span>{{ a.weeklyUsed === undefined ? '—' : `${Math.round(a.weeklyUsed)}%` }}
+          <span class="ai-window" :class="windowLevel(periodUsed(a))">
+            <span class="ai-window-label">{{ periodLabel(a) }}</span>{{ periodUsed(a) === undefined ? '—' : `${Math.round(periodUsed(a)!)}%` }}
           </span>
         </template>
         <span v-else class="ai-window balance">{{ headText(a) }}</span>
@@ -177,6 +188,17 @@ useEscapeToClose(
               </span>
               <span class="ai-bar-val">{{ Math.round(a.fiveHourUsed) }}%</span>
             </div>
+            <div v-if="a.monthlyUsed !== undefined" class="ai-bar-row">
+              <span class="ai-bar-label">编程月</span>
+              <span class="ai-bar">
+                <span
+                  class="ai-bar-fill"
+                  :class="a.monthlyUsed >= 90 ? 'danger' : a.monthlyUsed >= 70 ? 'warn' : 'ok'"
+                  :style="{ width: `${Math.min(100, a.monthlyUsed)}%` }"
+                ></span>
+              </span>
+              <span class="ai-bar-val">{{ Math.round(a.monthlyUsed) }}%</span>
+            </div>
             <div v-if="a.weeklyUsed !== undefined" class="ai-bar-row">
               <span class="ai-bar-label">每周</span>
               <span class="ai-bar">
@@ -195,7 +217,8 @@ useEscapeToClose(
             <div v-if="a.mcpRemaining !== undefined" class="ai-line">MCP 本月剩余 {{ a.mcpRemaining }} 次</div>
             <div class="ai-line dim">
               <template v-if="a.fiveHourReset">5h 窗 {{ fmtTime(a.fiveHourReset) }} 重置</template>
-              <template v-if="a.weeklyReset"> · 每周 {{ fmtTime(a.weeklyReset) }} 重置</template>
+              <template v-if="a.monthlyReset"> · {{ periodText(a) }} {{ fmtTime(a.monthlyReset) }} 重置</template>
+              <template v-else-if="a.weeklyReset"> · 每周 {{ fmtTime(a.weeklyReset) }} 重置</template>
             </div>
           </template>
         </div>

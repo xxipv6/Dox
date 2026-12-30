@@ -31,6 +31,9 @@ type aiUsageResult struct {
 	WeeklyUsed        *float64 `json:"weeklyUsed,omitempty"`
 	WeeklyRemaining   *float64 `json:"weeklyRemaining,omitempty"`
 	WeeklyReset       string   `json:"weeklyReset,omitempty"`
+	MonthlyUsed       *float64 `json:"monthlyUsed,omitempty"`
+	MonthlyRemaining  *float64 `json:"monthlyRemaining,omitempty"`
+	MonthlyReset      string   `json:"monthlyReset,omitempty"`
 	FiveHourUsed      *float64 `json:"fiveHourUsed,omitempty"`
 	FiveHourRemaining *float64 `json:"fiveHourRemaining,omitempty"`
 	FiveHourReset     string   `json:"fiveHourReset,omitempty"`
@@ -174,15 +177,34 @@ func parseKimi(acc store.AIAccountSummary, data map[string]any) aiUsageResult {
 			}
 		}
 	}
-	usage, _ := data["usage"].(map[string]any)
-	if usage == nil {
-		usage = map[string]any{}
+	// Kimi 新配额只有 5h（limit_5h）和月额度（limit_month_code / limit_month_total），
+	// 已无周额度；顶层遗留的 usage 字段不再使用，避免显示出残留的「周额度」。
+	usages, _ := data["usages"].(map[string]any)
+	// usages 里的 used_ratio（0~1 小数）转成已用/剩余百分比。
+	ratioQuota := func(key string) (used, remaining *float64, reset string) {
+		m, _ := usages[key].(map[string]any)
+		if m == nil {
+			return nil, nil, ""
+		}
+		r, ok := toNum(m["used_ratio"])
+		if !ok {
+			return nil, nil, ""
+		}
+		u := r * 100
+		rem := 100 - u
+		if rem < 0 {
+			rem = 0
+		}
+		return &u, &rem, strVal(m["reset_time"])
 	}
-	used, remaining := quotaFields(usage)
-	out.WeeklyUsed = used
-	out.WeeklyRemaining = remaining
-	if rt := strVal(usage["resetTime"]); rt != "" {
-		out.WeeklyReset = rt
+	mUsed, mRem, mReset := ratioQuota("limit_month_code")
+	if mUsed == nil {
+		mUsed, mRem, mReset = ratioQuota("limit_month_total")
+	}
+	if mUsed != nil {
+		out.MonthlyUsed = mUsed
+		out.MonthlyRemaining = mRem
+		out.MonthlyReset = mReset
 	}
 	limits, _ := data["limits"].([]any)
 	var five map[string]any
@@ -214,6 +236,12 @@ func parseKimi(acc store.AIAccountSummary, data map[string]any) aiUsageResult {
 	} else {
 		zero, hundred := 0.0, 100.0
 		out.FiveHourUsed, out.FiveHourRemaining = &zero, &hundred
+	}
+	if u, rem, rt := ratioQuota("limit_5h"); u != nil {
+		out.FiveHourUsed, out.FiveHourRemaining = u, rem
+		if rt != "" {
+			out.FiveHourReset = rt
+		}
 	}
 	return out
 }

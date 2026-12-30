@@ -524,8 +524,8 @@ export interface AiAccountInput {
 /**
  * 一个账号的一次查询结果。
  *
- * 三家平台的配额模型不同：Kimi/GLM 是「5 小时滚动窗 + 每周窗」，
- * DeepSeek 是余额 —— 字段全部可选，界面按 provider 挑着渲染。
+ * 三家平台的配额模型不同：Kimi 是「5 小时滚动窗 + 月额度」（旧版为周窗），
+ * GLM 是「5 小时滚动窗 + 每周窗」，DeepSeek 是余额 —— 字段全部可选，界面按 provider 挑着渲染。
  */
 export interface AiUsageResult {
   id: string
@@ -535,10 +535,14 @@ export interface AiUsageResult {
   error?: string
   /** 套餐等级（kimi membership / glm level） */
   membership?: string
-  /** 每周窗口（Kimi/GLM）：已用/剩余百分比与重置时间 */
+  /** 每周窗口（GLM / 旧版 Kimi）：已用/剩余百分比与重置时间 */
   weeklyUsed?: number
   weeklyRemaining?: number
   weeklyReset?: string
+  /** 月额度（Kimi 编程月额度 limit_month_code）：已用/剩余百分比与重置时间 */
+  monthlyUsed?: number
+  monthlyRemaining?: number
+  monthlyReset?: string
   /** 5 小时滚动窗（Kimi/GLM） */
   fiveHourUsed?: number
   fiveHourRemaining?: number
