@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: '可选：把本次 macOS arm64 DMG 上传到已存在的 Release tag（例如 v0.2.9）'
+        description: '可选：把本次 macOS arm64 DMG 上传到已存在的 Release tag（例如 v0.3.0）'
         required: false
         default: ''
 
